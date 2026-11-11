@@ -18,10 +18,10 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
     """
     Main function of the CANOE transportation sector.
 
-    Units: activity in billion passenger-km (Gpkm) or tonne-km (Gtkm), off-road
-    energy in PJ; capacity in thousand vehicles (road), Gpkm/y or Gtkm/y (air, rail,
-    marine), GW (chargers) and PJ/y (H2 stations); costs in M$ of the model currency
-    year.
+    Units: activity in billion passenger-km or billion tonne-km, off-road energy in
+    PJ; capacity in thousand vehicles (road), billion passenger-km or tonne-km per
+    year (air, rail, marine), GW (chargers) and PJ/y (H2 stations); costs in M$ of the
+    model currency year.
     """
     logger.info(
         f"Running TRANSPORTATION (high-resolution) sector on {cfg.database_file}...\n"

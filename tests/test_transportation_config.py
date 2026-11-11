@@ -9,11 +9,7 @@ from canoe.common import CANOEFuel, CANOEProvince
 from canoe.common.gdp import GDPProjectionPoint
 from canoe.initializer import CANOEBaseConfig
 from canoe.sector_config import resolve_sector_config
-from canoe.transportation.config import (
-    CANOETransportationConfig,
-    ChargingProfile,
-    MediumTruckClassSource,
-)
+from canoe.transportation.config import CANOETransportationConfig
 from canoe.transportation.technology_catalog import (
     Infrastructure,
     Powertrain,
@@ -57,15 +53,13 @@ class TestDefaultConfig:
         assert config.source_years.ceud == 2023
         assert config.range_representation == RangeRepresentation.NewCapacityShares
         assert not config.lifetimes.survival_curves
-        assert config.chargers.charging_profile == ChargingProfile.NHTS
+        assert config.chargers.charging_profile == "nhts"
         assert config.embodied_emissions is not None
         assert config.proxies.fuel_shares == {
             CANOEProvince.ALBERTA: "CA",
             CANOEProvince.NEWFOUNDLAND_AND_LABRADOR: "CA",
         }
-        assert config.proxies.medium_truck_classes == {
-            CANOEProvince.ONTARIO: MediumTruckClassSource.MTO
-        }
+        assert config.proxies.medium_truck_classes == {CANOEProvince.ONTARIO: "mto"}
 
     def test_optional_tables(self, base: CANOEBaseConfig):
         raw = _raw()

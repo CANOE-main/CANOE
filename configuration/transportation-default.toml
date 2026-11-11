@@ -13,9 +13,9 @@ module_name = "transportation"
 # ----------------------------------------------------------
 # Base-year activity (NRCan CEUD, source_years.ceud) projected with the CER GDP index,
 # read at demand_projection_point of each period (inherited from gdp_projection_point).
-# Cars: "gdp indexed", or "extrapolated" with their historical growth (passenger
+# Cars: "gdp_indexed", or "extrapolated" with their historical growth (passenger
 # light trucks then take the rest of the GDP-indexed total of both)
-car_demand = "gdp indexed"
+car_demand = "gdp_indexed"
 # CEUD series past their last year (up to the base year of the existing stock):
 # "constant" or "extrapolated"
 beyond_observed_years = "constant"
@@ -29,13 +29,14 @@ atb_efficiency_trajectory = "Mid"
 atb_cost_trajectory = "Mid"
 
 # New light-duty BEVs and PHEVs:
-#   "new capacity shares": one technology per range, their shares of new BEV (PHEV)
+#   "new_capacity_shares": one technology per range, their shares of new BEV (PHEV)
 #     capacity fixed by US sales by range (EPA OMEGA)
 #   "unconstrained": one technology per range, free shares
-#   "representative archetype": one BEV and one PHEV per class, sales-weighted
-range_representation = "new capacity shares"
+#   "representative_archetype": one BEV and one PHEV per class, sales-weighted
+range_representation = "new_capacity_shares"
 
-# Existing capacity below this is left out (k vehicles, Gpkm/y or Gtkm/y, GW)
+# Existing capacity below this is left out (k vehicles, billion passenger-km or
+# tonne-km per year, GW)
 existing_capacity_tolerance = 0.001
 
 # ----------------------------------------------------------
@@ -60,7 +61,7 @@ mto_vehicle_population = 2025  # Ontario MTO vehicle population reports
 # median of its curve). Other vehicles have fixed lifetimes.
 [lifetimes]
 survival_curves = false
-survival_source = "moves"        # "moves" (EPA MOVES6) or "nhtsa nems"
+survival_source = "moves"        # "moves" (EPA MOVES6) or "nhtsa_nems"
 tail_survival_threshold = 0.005  # past the source curve, retire at its last rate until this survives
 # survival_curve_max_age = 40    # age at which none survive, if earlier than the tail
 

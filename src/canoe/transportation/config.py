@@ -11,7 +11,6 @@ curves, range shares, embodied emissions, charging profile).
 """
 
 from collections.abc import Callable
-from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self, override
 
@@ -33,80 +32,33 @@ from canoe.transportation.technology_catalog import RangeRepresentation
 from ..common.module_inheritance import InheritsFromBase, inherit
 from ..initializer import CANOEBaseConfig
 
+# How CEUD series are extended past their last observed year: repeat the last value
+# or extend the historical trend
+BeyondObservedYears = Literal["constant", "extrapolated"]
 
-class BeyondObservedYears(StrEnum):
-    """How CEUD series are extended past their last observed year, up to the base
-    year of the existing stock."""
+# How car passenger-km are projected: with the GDP index like every other demand, or
+# with their historical growth (2013 onward, without 2020-21), passenger light trucks
+# then taking the rest of the GDP-indexed projection of both
+CarDemandProjection = Literal["gdp_indexed", "extrapolated"]
 
-    Constant = "constant"
-    """Repeat the last observed value."""
+# Technology trajectory of the NREL Transportation ATB: moderate, fast or slow
+# improvement, or none (today's technology)
+ATBTrajectory = Literal["Mid", "Advanced", "Conservative", "Constant"]
 
-    Extrapolated = "extrapolated"
-    """Extend the historical trend."""
+# Survival curves of cars, light trucks and trucks: EPA MOVES6, or NHTSA CAFE (cars,
+# light trucks, class 2b/3) with EIA NEMS scrappage (classes 7-8)
+SurvivalSource = Literal["moves", "nhtsa_nems"]
 
+# GREET vehicle-cycle materials of the light-duty vehicles
+EmbodiedMaterials = Literal["conventional", "lightweight"]
 
-class CarDemandProjection(StrEnum):
-    """How the passenger-km of cars are projected."""
+# Travel survey behind the light-duty charging profile (RAMP simulation of Ontario
+# BEVs, 2018 weather): US NHTS or Ontario GGH Transportation Tomorrow Survey
+ChargingProfile = Literal["nhts", "tts"]
 
-    GDPIndexed = "gdp indexed"
-    """With the GDP index, as every other demand."""
-
-    Extrapolated = "extrapolated"
-    """With the historical growth rate of car passenger-km (2013 onward, without
-    2020 and 2021); passenger light trucks take the rest of the GDP-indexed
-    projection of cars and passenger light trucks together."""
-
-
-class ATBTrajectory(StrEnum):
-    """Technology trajectory of the NREL Transportation ATB."""
-
-    Mid = "Mid"
-    """Moderate technology improvement."""
-    Advanced = "Advanced"
-    """Fast technology improvement."""
-    Conservative = "Conservative"
-    """Slow technology improvement."""
-    Constant = "Constant"
-    """Today's technology, no improvement."""
-
-
-class SurvivalSource(StrEnum):
-    """Source of the survival curves of cars, light trucks and trucks."""
-
-    MOVES = "moves"
-    """EPA MOVES6 survival rates (cars, light trucks, heavy-duty vehicles)."""
-
-    NHTSAAndNEMS = "nhtsa nems"
-    """NHTSA CAFE survival (cars, light trucks, class 2b/3) and EIA NEMS scrappage
-    (classes 7-8)."""
-
-
-class EmbodiedMaterials(StrEnum):
-    """GREET vehicle-cycle materials of the light-duty vehicles."""
-
-    Conventional = "conventional"
-    """Conventional materials."""
-    Lightweight = "lightweight"
-    """Lightweight materials."""
-
-
-class ChargingProfile(StrEnum):
-    """Travel behaviour behind the hourly profile of the light-duty chargers (RAMP
-    mobility simulation of Ontario BEVs, 2018 weather)."""
-
-    NHTS = "nhts"
-    """US National Household Travel Survey."""
-    TTS = "tts"
-    """Ontario Greater Golden Horseshoe Transportation Tomorrow Survey."""
-
-
-class MediumTruckClassSource(StrEnum):
-    """Source of the shares of the medium-truck GVWR classes."""
-
-    MTO = "mto"
-    """Ontario MTO registrations by gross weight (classes 2b to 7). Ontario only."""
-    Wards = "wards"
-    """Wards Intelligence national sales shares, 2020 (classes 3 to 7)."""
+# Source of the medium-truck GVWR class shares: Ontario MTO registrations (classes 2b
+# to 7, Ontario only) or Wards national sales shares, 2020 (classes 3 to 7)
+MediumTruckClassSource = Literal["mto", "wards"]
 
 
 class SourceYears(BaseModel):
@@ -138,7 +90,7 @@ class LifetimesConfig(BaseModel):
     (`lifetime_survival_curve`), with the existing stock as surviving cohorts;
     otherwise each class has a fixed lifetime, the median of its curve."""
 
-    survival_source: SurvivalSource = SurvivalSource.MOVES
+    survival_source: SurvivalSource = "moves"
     """Source of the survival curves (and of the medians)."""
 
     tail_survival_threshold: float = Field(default=0.005, gt=0, lt=1)
@@ -161,7 +113,7 @@ class ChargersConfig(BaseModel):
     """Medium- and heavy-duty electric vehicles per charger port, for the existing
     chargers."""
 
-    charging_profile: ChargingProfile | None = ChargingProfile.NHTS
+    charging_profile: ChargingProfile | None = "nhts"
     """Hourly profile of the light-duty chargers; None writes none (they are then
     limited only by their annual utilisation)."""
 
@@ -174,7 +126,7 @@ class EmbodiedEmissionsConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)  # pyright: ignore[reportUnannotatedClassAttribute]
 
-    materials: EmbodiedMaterials = EmbodiedMaterials.Conventional
+    materials: EmbodiedMaterials = "conventional"
     """Materials of the light-duty vehicles."""
 
 
@@ -211,12 +163,12 @@ class ProxiesConfig(BaseModel):
     data."""
 
     medium_truck_classes: dict[CANOEProvince, MediumTruckClassSource] = {
-        CANOEProvince.ONTARIO: MediumTruckClassSource.MTO
+        CANOEProvince.ONTARIO: "mto"
     }
     """Source of the medium-truck class shares by province; provinces not listed use
     `medium_truck_classes_default`."""
 
-    medium_truck_classes_default: MediumTruckClassSource = MediumTruckClassSource.Wards
+    medium_truck_classes_default: MediumTruckClassSource = "wards"
     """Source of the medium-truck class shares of the provinces not listed."""
 
     fuel_shares: dict[CANOEProvince, Literal["CA"] | CANOEProvince] = {
@@ -239,8 +191,7 @@ class ProxiesConfig(BaseModel):
                 raise ValueError(
                     f"{name}: only Ontario has data (MTO), got {province.short()}"
                 )
-        sources = [*self.medium_truck_classes.items()]
-        mto = [p.short() for p, s in sources if s is MediumTruckClassSource.MTO]
+        mto = [p.short() for p, s in self.medium_truck_classes.items() if s == "mto"]
         if any(p != "ON" for p in mto):
             raise ValueError(
                 f"medium_truck_classes: MTO covers Ontario only, got {mto}"
@@ -304,17 +255,17 @@ class CANOETransportationConfig(InheritsFromBase, CANOEModule):
     gdp_scenario: CERScenario = inherit()
     """CER scenario of the GDP projections. Inherited."""
 
-    car_demand: CarDemandProjection = CarDemandProjection.GDPIndexed
+    car_demand: CarDemandProjection = "gdp_indexed"
     """How the passenger-km of cars are projected."""
 
-    beyond_observed_years: BeyondObservedYears = BeyondObservedYears.Constant
+    beyond_observed_years: BeyondObservedYears = "constant"
     """How CEUD series are extended past `source_years.ceud`."""
 
     # Technologies
-    atb_efficiency_trajectory: ATBTrajectory = ATBTrajectory.Mid
+    atb_efficiency_trajectory: ATBTrajectory = "Mid"
     """ATB trajectory of the efficiencies of the new vehicles."""
 
-    atb_cost_trajectory: ATBTrajectory = ATBTrajectory.Mid
+    atb_cost_trajectory: ATBTrajectory = "Mid"
     """ATB trajectory of the costs of the new vehicles."""
 
     range_representation: RangeRepresentation = RangeRepresentation.NewCapacityShares
@@ -339,8 +290,8 @@ class CANOETransportationConfig(InheritsFromBase, CANOEModule):
 
     # Existing stock
     existing_capacity_tolerance: float = Field(default=0.001, ge=0)
-    """Existing capacity below this (k vehicles, Gpkm/y or Gtkm/y, GW) is left
-    out."""
+    """Existing capacity below this (k vehicles, billion passenger-km or tonne-km per
+    year, GW) is left out."""
 
     # Runtime switches
     validation_behavior: ValidationBehavior = "error"

@@ -24,7 +24,7 @@ from canoe.common.naming import get_commodity_name, get_fuel_commodity_in_sector
 class RangeRepresentation(StrEnum):
     """How new light-duty BEVs and PHEVs are represented."""
 
-    NewCapacityShares = "new capacity shares"
+    NewCapacityShares = "new_capacity_shares"
     """One technology per electric range (BEV 150 to 400 miles, PHEV 35 and 50
     miles), whose shares of the new BEV (PHEV) capacity of each class are fixed by
     the US sales by range (EPA OMEGA)."""
@@ -32,7 +32,7 @@ class RangeRepresentation(StrEnum):
     Unconstrained = "unconstrained"
     """One technology per electric range, with no constraint on their shares."""
 
-    RepresentativeArchetype = "representative archetype"
+    RepresentativeArchetype = "representative_archetype"
     """One technology per class for BEVs and one for PHEVs, with the parameters of
     the ranges averaged with the US sales by range (EPA OMEGA)."""
 
@@ -85,11 +85,13 @@ class TransportDemand(StrEnum):
         Units of the demand: billion passenger-km, billion tonne-km or PJ.
 
         >>> TransportDemand.FreightRail.units()
-        'Gtkm'
+        'billion tonne-km'
         """
         if self is TransportDemand.OffRoad:
             return "PJ"
-        return "Gpkm" if self.value.startswith("PKM") else "Gtkm"
+        if self.value.startswith("PKM"):
+            return "billion passenger-km"
+        return "billion tonne-km"
 
 
 class Powertrain(StrEnum):
