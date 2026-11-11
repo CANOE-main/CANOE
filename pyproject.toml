@@ -60,7 +60,7 @@ dependencies = [
 addopts = "--doctest-modules"
 # Doctests are collected from canoe_objects (see src/canoe/canoe_objects/conftest.py),
 # the commercial and agriculture configurations, the electricity, fuel, industry,
-# residential and transportation modules, and the census divisions, ceud, gdp, periods,
+# residential and transportation modules, and the census divisions, ceud, projections, periods,
 # provinces, fuels, sectors and emissions modules
 testpaths = [
   "tests",
@@ -75,7 +75,7 @@ testpaths = [
   "src/canoe/common/ceud.py",
   "src/canoe/common/config_paths.py",
   "src/canoe/common/emissions.py",
-  "src/canoe/common/gdp.py",
+  "src/canoe/common/projections.py",
   "src/canoe/common/naming.py",
   "src/canoe/common/periods.py",
   "src/canoe/common/provinces.py",

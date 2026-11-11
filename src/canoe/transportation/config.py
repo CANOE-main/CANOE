@@ -24,7 +24,7 @@ from canoe.common import (
     GoldConnectorConfig,
     naming,
 )
-from canoe.common.gdp import CERScenario, GDPProjectionPoint
+from canoe.common.projections import DemandProjectionPoint, GDPSource
 from canoe.common.validation import ValidationBehavior
 from canoe.transportation.build import build_transportation
 from canoe.transportation.technology_catalog import RangeRepresentation
@@ -217,7 +217,6 @@ class CANOETransportationConfig(InheritsFromBase, CANOEModule):
     # Fields inherited as-is need no entry here; only renames/derivations do.
     _INHERIT_RESOLVERS: ClassVar[dict[str, Callable[[CANOEBaseConfig], Any]]] = {
         "database_file": lambda base: Path(base.db_output_dir),
-        "demand_projection_point": lambda base: base.gdp_projection_point,
     }
 
     # Identity
@@ -248,12 +247,11 @@ class CANOETransportationConfig(InheritsFromBase, CANOEModule):
     """Years of the data sources."""
 
     # Demand projections
-    demand_projection_point: GDPProjectionPoint = inherit()
-    """Year of each period at which the demand driver is read. Inherited from
-    `gdp_projection_point`."""
+    demand_projection_point: DemandProjectionPoint = inherit()
+    """Year of each period at which the demand driver is read. Inherited."""
 
-    gdp_scenario: CERScenario = inherit()
-    """CER scenario of the GDP projections. Inherited."""
+    gdp: GDPSource = inherit()
+    """Source of the projected GDP. Inherited."""
 
     car_demand: CarDemandProjection = "gdp_indexed"
     """How the passenger-km of cars are projected."""
@@ -309,6 +307,10 @@ class CANOETransportationConfig(InheritsFromBase, CANOEModule):
             version_code=self.data_version,
             province=None,
         )
+
+    @override
+    def get_sector(self) -> CANOESector:
+        return CANOESector.Transportation
 
     @override
     def run(self) -> CANOEModuleOutput:

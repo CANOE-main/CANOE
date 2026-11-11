@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from canoe.common import CANOEFuel, CANOEProvince
-from canoe.common.gdp import GDPProjectionPoint
+from canoe.common.projections import DemandProjectionPoint
 from canoe.initializer import CANOEBaseConfig
 from canoe.sector_config import resolve_sector_config
 from canoe.transportation.config import CANOETransportationConfig
@@ -45,7 +45,7 @@ class TestDefaultConfig:
         assert config.data_version == base.data_version
         assert config.provinces == base.provinces
         assert config.existing_periods == base.existing_periods
-        assert config.demand_projection_point == GDPProjectionPoint.PeriodEnd
+        assert config.demand_projection_point == DemandProjectionPoint.PeriodEnd
         assert config.get_dataset_code() == f"TRPHR{base.data_version}"
 
     def test_options_of_the_previous_default_scenario(self, base: CANOEBaseConfig):

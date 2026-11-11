@@ -1,5 +1,5 @@
 module_name = "transportation"
-# data_version, provinces, periods, gdp_scenario, gdp_projection_point and
+# data_version, provinces, periods, gdp, demand_projection_point and
 # model_currency_year are inherited from [compiler.base]; set them here to override
 #
 # Every demand (passenger-km, tonne-km, off-road PJ) is served by one class of
@@ -12,7 +12,7 @@ module_name = "transportation"
 #                   DEMAND PROJECTION
 # ----------------------------------------------------------
 # Base-year activity (NRCan CEUD, source_years.ceud) projected with the CER GDP index,
-# read at demand_projection_point of each period (inherited from gdp_projection_point).
+# read at demand_projection_point of each period (inherited).
 # Cars: "gdp_indexed", or "extrapolated" with their historical growth (passenger
 # light trucks then take the rest of the GDP-indexed total of both)
 car_demand = "gdp_indexed"
