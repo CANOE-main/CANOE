@@ -6,8 +6,9 @@ Central emissions step of the pipeline.
   under the electricity sector's data set. Modules can then write emission activities
   that reference those commodities.
 - `finalize`, after the modules run: checks the modules' emission declarations against
-  the emission activities in the database, then adds a CO2-equivalent row for every
-  emitting flow (with the `data_id` of its gas rows), weighting the gases by the
+  the emission activities and embodied emissions in the database, then adds a
+  CO2-equivalent row for every emitting flow and for every technology vintage with
+  embodied emissions (with the `data_id` of its gas rows), weighting the gases by the
   configured global warming potentials.
 
 Modules only write the real gases; CO2-equivalents are always derived here, so every
@@ -24,6 +25,7 @@ from canoe_schema.v4_0 import (
     CostEmission,
     DataSet,
     EmissionActivity,
+    EmissionEmbodied,
     Technology,
 )
 from loguru import logger
@@ -122,12 +124,19 @@ def finalize(
     Raises
     ------
     ValueError
-        If a module wrote CO2-equivalent rows itself, or emission activities for a gas
-        its sector did not declare.
+        If a module wrote CO2-equivalent rows itself, or emission activities or
+        embodied emissions for a gas its sector did not declare.
     """
     activities = _read_gas_activities(db_conn)
-    _check_declarations(activities, declarations)
+    embodied = _read_gas_embodied_emissions(db_conn)
+    _check_declarations(
+        pd.concat(
+            [activities[["sector", "emis_comm"]], embodied[["sector", "emis_comm"]]]
+        ),
+        declarations,
+    )
     _write_co2_equivalents(db_conn, activities, config)
+    _write_embodied_co2_equivalents(db_conn, embodied, config)
 
 
 def _read_gas_activities(db_conn: Connection) -> pd.DataFrame:
@@ -152,14 +161,35 @@ def _read_gas_activities(db_conn: Connection) -> pd.DataFrame:
     return activities
 
 
+def _read_gas_embodied_emissions(db_conn: Connection) -> pd.DataFrame:
+    """Embodied emissions of the gases, with the sector of their technology"""
+    embodied = pd.read_sql_query(
+        f"""
+        SELECT e.region, e.emis_comm, e.tech, e.vintage, e.value, e.units, e.data_id,
+               t.sector
+        FROM {EmissionEmbodied.__table_name__} e
+        LEFT JOIN {Technology.__table_name__} t ON t.tech = e.tech
+        """,
+        db_conn,
+    )
+    co2e_rows = embodied[embodied["emis_comm"] == get_co2_equivalent_commodity_name()]
+    if not co2e_rows.empty:
+        raise ValueError(
+            "CO2-equivalent embodied emissions are derived by the central emissions "
+            + f"step; modules must only write the gases. Found for: {sorted(set(co2e_rows['tech']))}"
+        )
+    return embodied
+
+
 def _check_declarations(
-    activities: pd.DataFrame, declarations: list[CANOEEmissionDeclaration]
+    emissions: pd.DataFrame, declarations: list[CANOEEmissionDeclaration]
 ) -> None:
+    """`emissions`: the (sector, emis_comm) of every gas row written by the modules"""
     declared = {
         (d.sector.name.lower(), get_emission_commodity_name(d.emission))
         for d in declarations
     }
-    written = set(zip(activities["sector"], activities["emis_comm"]))
+    written = set(zip(emissions["sector"], emissions["emis_comm"]))
 
     undeclared = written - declared
     if undeclared:
@@ -221,5 +251,57 @@ def _write_co2_equivalents(
     ]
     sql, params = EmissionActivity.bulk_insert_or_ignore_sql(
         co2e_activities, include_nulls=True
+    )
+    db_conn.executemany(sql, params)
+
+
+def _write_embodied_co2_equivalents(
+    db_conn: Connection, embodied: pd.DataFrame, config: EmissionsConfig
+) -> None:
+    """
+    One CO2-equivalent row per technology vintage with embodied emissions: sum of the
+    gases weighted by the GWPs
+    """
+    if embodied.empty:
+        return
+    gwp = {
+        get_emission_commodity_name(emission): factor
+        for emission, factor in config.gwp.factors().items()
+    }
+    vintage = ["region", "tech", "vintage", "data_id"]
+
+    mixed_units = embodied.groupby(vintage)["units"].nunique(dropna=False) > 1
+    if mixed_units.any():
+        raise ValueError(
+            "The embodied gases of a technology vintage must share units to add them "
+            + f"up. Mixed units for: {list(mixed_units[mixed_units].index)[:5]}"
+        )
+
+    weighted = embodied.assign(
+        co2e=embodied["value"] * embodied["emis_comm"].map(gwp)  # pyright: ignore[reportArgumentType]
+    )
+    co2e = weighted.groupby(vintage, as_index=False).agg(
+        value=("co2e", "sum"), units=("units", "first")
+    )
+
+    notes = (
+        f"Sum of the {', '.join(e.value for e in CANOEEmission)} embodied emissions "
+        + f"weighted by their {config.gwp.get_desc_name()} global warming potentials"
+    )
+    co2e_embodied = [
+        EmissionEmbodied(
+            region=row.region,  # pyright: ignore[reportAttributeAccessIssue]
+            emis_comm=get_co2_equivalent_commodity_name(),
+            tech=row.tech,  # pyright: ignore[reportAttributeAccessIssue]
+            vintage=row.vintage,  # pyright: ignore[reportAttributeAccessIssue]
+            value=row.value,  # pyright: ignore[reportAttributeAccessIssue]
+            units=row.units,  # pyright: ignore[reportAttributeAccessIssue]
+            notes=notes if i == 0 else None,
+            data_id=row.data_id,  # pyright: ignore[reportAttributeAccessIssue]
+        )
+        for i, row in enumerate(co2e.itertuples(index=False))
+    ]
+    sql, params = EmissionEmbodied.bulk_insert_or_ignore_sql(
+        co2e_embodied, include_nulls=True
     )
     db_conn.executemany(sql, params)

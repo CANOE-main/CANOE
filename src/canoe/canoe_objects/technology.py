@@ -25,6 +25,7 @@ from canoe_schema.v4_0 import (
     CostVariable,
     Efficiency,
     EmissionActivity,
+    EmissionEmbodied,
     ExistingCapacity,
     LifetimeProcess,
     LifetimeTech,
@@ -142,6 +143,7 @@ class TechnologyEntity:
     - capacity factor limits for commodities that are not outputs
     - emission factors for commodities that are not inputs, or for a (region, vintage)
       without efficiency for that input
+    - embodied emissions for a (region, vintage) without any efficiency
     - a storage duration or seasonal storage on a technology that is not storage
     - reserve capacity derates on a technology not in the reserve, or for a
       (region, vintage) without any efficiency
@@ -260,6 +262,8 @@ class TechnologyEntity:
         ] = {}
         # (emission commodity, input commodity) -> emission factor
         self.input_emission_factors: dict[tuple[str, str], InputEmissionFactor] = {}
+        # emission commodity -> emissions per unit of new capacity
+        self.embodied_emissions: dict[str, Parameter[RegionVintageArray]] = {}
         self.storage_duration: Parameter[RegionalValuesArray] | None = None
         # operator -> activity limit
         self.activity_limits: dict[OperatorCode, Parameter[RegionPeriodArray]] = {}
@@ -853,6 +857,70 @@ class TechnologyEntity:
         )
         return self
 
+    def with_embodied_emission(
+        self,
+        emission_commodity: str,
+        emissions: RegionVintageArray,
+        notes: str | None = None,
+        data_quality: DataQualityProfile | None = None,
+        reference_code: str | None = None,
+        units: str | None = None,
+    ):
+        """
+        Emit `emission_commodity` when capacity is built, e.g. the emissions of
+        manufacturing a vehicle.
+
+        Writes `emission_embodied`: one row per (region, vintage) with a value. Temoa
+        counts the emissions of the new capacity of a vintage in the period of that
+        vintage, spread evenly over its years; existing vintages are not counted.
+        Calling it again with the same emission replaces the values.
+
+        Parameters
+        ----------
+        emission_commodity : str
+            Emission commodity, see `get_emission_commodity_name`.
+        emissions : RegionVintageArray
+            Emissions per unit of new capacity, by region and vintage.
+        units : str, optional
+            Units of the emissions per unit of capacity, e.g. "kt/kunit" for vehicles
+            counted in thousands.
+
+        Examples
+        --------
+        Heat pumps whose manufacture emits 2 kt of CO2 per PJ/y of capacity:
+
+        >>> from canoe.common import CANOESector
+        >>> regions = [CANOEProvince.ONTARIO]
+        >>> vintages = [2025, 2030]
+        >>> heat_pump = (
+        ...     TechnologyEntity(
+        ...         "C_SPH_HP", "C_D_SPH", DatasetIdentifier(CANOESector.Commercial, "DOC", "001")
+        ...     )
+        ...     .with_efficiency("C_elc", RegionVintageArray(regions, vintages, fill=3.0))
+        ...     .with_embodied_emission(
+        ...         "co2", RegionVintageArray(regions, vintages, fill=2.0), units="kt/(PJ/y)"
+        ...     )
+        ... )
+        >>> heat_pump.build(db)
+        >>> db.execute(
+        ...     "SELECT region, emis_comm, tech, vintage, value, units FROM emission_embodied"
+        ... ).fetchall()
+        [('ON', 'co2', 'C_SPH_HP', 2025, 2.0, 'kt/(PJ/y)'), ('ON', 'co2', 'C_SPH_HP', 2030, 2.0, 'kt/(PJ/y)')]
+
+        Embodied emissions need an efficiency for their vintage:
+
+        >>> heat_pump.with_embodied_emission(
+        ...     "co2", RegionVintageArray(regions, [2035], fill=2.0)
+        ... ).validate()
+        Traceback (most recent call last):
+        ...
+        ValueError: Technology C_SPH_HP: co2 embodied emission without efficiency at Ontario, 2035
+        """
+        self.embodied_emissions[emission_commodity] = Parameter(
+            emissions, ParameterMetadata(notes, reference_code, data_quality, units)
+        )
+        return self
+
     def with_storage_duration(
         self,
         hours: RegionalValuesArray,
@@ -1244,6 +1312,10 @@ class TechnologyEntity:
             },
             "ramp up rate": self.ramp_up,
             "ramp down rate": self.ramp_down,
+            **{
+                f"embodied emission ({emission})": emissions
+                for emission, emissions in self.embodied_emissions.items()
+            },
         }
         for parameter_name, parameter in parameters.items():
             if parameter is not None and not parameter.values.to_records():
@@ -1378,10 +1450,14 @@ class TechnologyEntity:
                     + f"at {region}, {period}"
                 )
 
-        # Existing capacity and investment costs
+        # Existing capacity, investment costs, and embodied emissions
         vintage_parameters = {
             "existing capacity": self.existing_capacity,
             "investment cost": self.investment_cost,
+            **{
+                f"{emission} embodied emission": emissions
+                for emission, emissions in self.embodied_emissions.items()
+            },
         }
         for parameter_name, parameter in vintage_parameters.items():
             if parameter is None:
@@ -1796,6 +1872,29 @@ class TechnologyEntity:
                 continue
             sql, params = EmissionActivity.bulk_insert_or_ignore_sql(
                 emission_activities, include_nulls=True
+            )
+            db_conn.executemany(sql, params)
+
+        # Embodied emissions
+        for emission, emissions in self.embodied_emissions.items():
+            meta = emissions.metadata
+            embodied = [
+                EmissionEmbodied(
+                    region=row["region"].short(),
+                    emis_comm=emission,
+                    tech=self.name,
+                    vintage=row["vintage"],
+                    value=row["value"],
+                    units=meta.units,
+                    notes=options.notes(meta, i),
+                    data_source=options.reference(meta, i),
+                    data_id=options.dataset_code(row["region"]),
+                    **options.data_quality(meta, i),
+                )
+                for i, row in enumerate(emissions.values.to_records())
+            ]
+            sql, params = EmissionEmbodied.bulk_insert_or_ignore_sql(
+                embodied, include_nulls=True
             )
             db_conn.executemany(sql, params)
 

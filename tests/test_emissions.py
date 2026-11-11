@@ -56,6 +56,17 @@ def _write_activity(
     )
 
 
+def _write_embodied(
+    db: sqlite3.Connection, emission: str, value: float, units: str = "kt/(PJ/y)"
+) -> None:
+    db.execute(
+        "INSERT INTO emission_embodied "  # pyright: ignore[reportImplicitStringConcatenation]
+        "(region, emis_comm, tech, vintage, value, units, data_id) "
+        "VALUES ('ON', ?, 'C_FRN', 2025, ?, ?, 'COMTEST')",
+        (emission, value, units),
+    )
+
+
 class TestInit:
     def test_registers_gases_and_co2_equivalent(self, db: sqlite3.Connection):
         emissions_processing.init(db, EmissionsConfig(), REGIONS, PERIODS, DATA_ID)
@@ -133,3 +144,63 @@ class TestFinalize:
         emissions_processing.init(db, EmissionsConfig(), REGIONS, PERIODS, DATA_ID)
         emissions_processing.finalize(db, EmissionsConfig(), COMMERCIAL_GASES)
         assert db.execute("SELECT COUNT(*) FROM emission_activity").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM emission_embodied").fetchone() == (0,)
+
+
+class TestFinalizeEmbodied:
+    def test_co2_equivalent_is_the_gwp_weighted_sum(self, db: sqlite3.Connection):
+        emissions_processing.init(db, EmissionsConfig(), REGIONS, PERIODS, DATA_ID)
+        _write_embodied(db, "co2", 2.0)
+        _write_embodied(db, "ch4", 0.01)
+        _write_embodied(db, "n2o", 0.001)
+        emissions_processing.finalize(db, EmissionsConfig(), COMMERCIAL_GASES)
+
+        ((region, tech, vintage, value, units, data_id),) = db.execute(
+            "SELECT region, tech, vintage, value, units, data_id "  # pyright: ignore[reportImplicitStringConcatenation]
+            "FROM emission_embodied WHERE emis_comm = 'co2e'"
+        ).fetchall()
+        gwp = GlobalWarmingPotential.AR5_100.factors()
+        expected = (
+            2.0 * gwp[CANOEEmission.CO2]
+            + 0.01 * gwp[CANOEEmission.CH4]
+            + 0.001 * gwp[CANOEEmission.N2O]
+        )
+        assert value == pytest.approx(expected)
+        assert (region, tech, vintage) == ("ON", "C_FRN", 2025)
+        assert (units, data_id) == ("kt/(PJ/y)", "COMTEST")
+
+    def test_activities_and_embodied_get_their_own_co2_equivalents(
+        self, db: sqlite3.Connection
+    ):
+        emissions_processing.init(db, EmissionsConfig(), REGIONS, PERIODS, DATA_ID)
+        _write_activity(db, "co2", 50.0)
+        _write_embodied(db, "co2", 2.0)
+        emissions_processing.finalize(db, EmissionsConfig(), COMMERCIAL_GASES)
+
+        activity = db.execute(
+            "SELECT activity FROM emission_activity WHERE emis_comm = 'co2e'"
+        ).fetchall()
+        embodied = db.execute(
+            "SELECT value FROM emission_embodied WHERE emis_comm = 'co2e'"
+        ).fetchall()
+        assert activity == [(50.0,)]
+        assert embodied == [(2.0,)]
+
+    def test_undeclared_emission_is_rejected(self, db: sqlite3.Connection):
+        emissions_processing.init(db, EmissionsConfig(), REGIONS, PERIODS, DATA_ID)
+        _write_embodied(db, "co2", 2.0)
+        with pytest.raises(ValueError, match="no module declared"):
+            emissions_processing.finalize(db, EmissionsConfig(), [])
+
+    def test_modules_cannot_write_co2_equivalents(self, db: sqlite3.Connection):
+        emissions_processing.init(db, EmissionsConfig(), REGIONS, PERIODS, DATA_ID)
+        _write_embodied(db, "co2e", 2.0)
+        with pytest.raises(ValueError, match="must only write the gases"):
+            emissions_processing.finalize(db, EmissionsConfig(), COMMERCIAL_GASES)
+
+    def test_gases_of_a_vintage_must_share_units(self, db: sqlite3.Connection):
+        emissions_processing.init(db, EmissionsConfig(), REGIONS, PERIODS, DATA_ID)
+        _write_embodied(db, "co2", 2.0, units="kt/kunit")
+        _write_embodied(db, "ch4", 10.0, units="t/kunit")
+        with pytest.raises(ValueError, match="share units"):
+            emissions_processing.finalize(db, EmissionsConfig(), COMMERCIAL_GASES)
