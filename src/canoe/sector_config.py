@@ -22,6 +22,7 @@ from .ghost.config import CANOEGhostConfig
 from .industry.config import CANOEIndustryConfig
 from .initializer import CANOEBaseConfig
 from .residential.config import CANOEResidentialConfig
+from .transportation.config import CANOETransportationConfig
 
 # Add new sector configs here as they're implemented
 SectorConfig = Annotated[
@@ -30,7 +31,8 @@ SectorConfig = Annotated[
     | CANOEIndustryConfig
     | CANOEResidentialConfig
     | CANOEGhostConfig
-    | CANOECEFConfig,
+    | CANOECEFConfig
+    | CANOETransportationConfig,
     Field(discriminator="module_name"),
 ]
 

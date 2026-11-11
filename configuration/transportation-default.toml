@@ -1,0 +1,101 @@
+module_name = "transportation"
+# data_version, provinces, periods, gdp_scenario, gdp_projection_point and
+# model_currency_year are inherited from [compiler.base]; set them here to override
+#
+# Every demand (passenger-km, tonne-km, off-road PJ) is served by one class of
+# vehicles: existing technologies (-EXS) hold the stock of the existing vintages, new
+# technologies (-NEW) one per powertrain. EV chargers and H2 stations supply the
+# vehicles. The catalog is fixed; the options below choose how its parameters are
+# computed and which optional structures are written.
+
+# ----------------------------------------------------------
+#                   DEMAND PROJECTION
+# ----------------------------------------------------------
+# Base-year activity (NRCan CEUD, source_years.ceud) projected with the CER GDP index,
+# read at demand_projection_point of each period (inherited from gdp_projection_point).
+# Cars: "gdp indexed", or "extrapolated" with their historical growth (passenger
+# light trucks then take the rest of the GDP-indexed total of both)
+car_demand = "gdp indexed"
+# CEUD series past their last year (up to the base year of the existing stock):
+# "constant" or "extrapolated"
+beyond_observed_years = "constant"
+
+# ----------------------------------------------------------
+#                     TECHNOLOGIES
+# ----------------------------------------------------------
+# NREL Transportation ATB trajectory of the new vehicles: "Mid", "Advanced",
+# "Conservative" or "Constant"
+atb_efficiency_trajectory = "Mid"
+atb_cost_trajectory = "Mid"
+
+# New light-duty BEVs and PHEVs:
+#   "new capacity shares": one technology per range, their shares of new BEV (PHEV)
+#     capacity fixed by US sales by range (EPA OMEGA)
+#   "unconstrained": one technology per range, free shares
+#   "representative archetype": one BEV and one PHEV per class, sales-weighted
+range_representation = "new capacity shares"
+
+# Existing capacity below this is left out (k vehicles, Gpkm/y or Gtkm/y, GW)
+existing_capacity_tolerance = 0.001
+
+# ----------------------------------------------------------
+#                     RUNTIME SWITCHES
+# ----------------------------------------------------------
+# "error" or "warning"
+validation_behavior = "error"      # database lacks periods, regions or time slices
+missing_data_behavior = "warning"  # data missing
+
+# ----------------------------------------------------------
+#                      SOURCE YEARS
+# ----------------------------------------------------------
+[source_years]
+ceud = 2023                    # NRCan CEUD transportation tables: base year
+mto_vehicle_population = 2025  # Ontario MTO vehicle population reports
+
+# ----------------------------------------------------------
+#                       LIFETIMES
+# ----------------------------------------------------------
+# Cars, light trucks and trucks: survival curves (lifetime_survival_curve, the
+# existing stock as surviving cohorts) or, if false, a fixed lifetime per class (the
+# median of its curve). Other vehicles have fixed lifetimes.
+[lifetimes]
+survival_curves = false
+survival_source = "moves"        # "moves" (EPA MOVES6) or "nhtsa nems"
+tail_survival_threshold = 0.005  # past the source curve, retire at its last rate until this survives
+# survival_curve_max_age = 40    # age at which none survive, if earlier than the tail
+
+# ----------------------------------------------------------
+#                      EV CHARGERS
+# ----------------------------------------------------------
+[chargers]
+# Electric vehicles per charger port, for the existing chargers
+light_duty_evs_per_port = 1.0
+medium_heavy_duty_evs_per_port = 1.5
+# Hourly profile of the light-duty chargers: "nhts" (US travel survey) or "tts"
+# (Ontario GGH travel survey); leave out for none
+charging_profile = "nhts"
+
+# ----------------------------------------------------------
+#                   EMBODIED EMISSIONS
+# ----------------------------------------------------------
+# Vehicle-cycle emissions of the new road vehicles (GREET); remove the table for none
+[embodied_emissions]
+materials = "conventional"  # light-duty vehicles: "conventional" or "lightweight"
+
+# ----------------------------------------------------------
+#                        PROXIES
+# ----------------------------------------------------------
+# Whose data each province uses where a source doesn't cover every province
+[proxies]
+# Only Ontario has these (MTO registrations, RAMP charging simulation)
+light_duty_class_mix = "ON"
+vehicle_ages = "ON"
+charging_profile = "ON"
+# Medium-truck GVWR class shares: "mto" (Ontario only) or "wards" (national)
+medium_truck_classes = { ON = "mto" }
+medium_truck_classes_default = "wards"
+# StatCan fuel shares of the existing stock for provinces whose data is suppressed:
+# a province or "CA" (Canada)
+fuel_shares = { AB = "CA", NLLAB = "CA" }
+# iZEV rebates: provinces with fewer BEVs or PHEVs than this use the national records
+zev_rebate_min_vehicles = 100
