@@ -1,0 +1,564 @@
+import sqlite3
+from dataclasses import replace
+
+import pandas as pd
+import pytest
+from canoe_schema.sql import get_sql_schema
+
+from canoe.common import CANOEFuel, CANOEProvince, CANOESector
+from canoe.common.naming import DatasetIdentifier
+from canoe.transportation.entities import (
+    TransportationEntities,
+    VehicleParameters,
+    build_demand,
+    build_offroad_energy,
+    build_vehicle_technologies,
+    build_vehicle_technology,
+)
+from canoe.transportation.technology_catalog import (
+    Powertrain,
+    RangeRepresentation,
+    TransportClass,
+    TransportDemand,
+    VehicleTechnology,
+    vehicle_technologies,
+)
+
+ON, QC = CANOEProvince.ONTARIO, CANOEProvince.QUEBEC
+REGIONS = [ON, QC]
+EXISTING_PERIODS = [2015, 2020]
+MODEL_PERIODS = [2025, 2030]
+LIFETIME = 30.0
+DATA_ID = DatasetIdentifier(CANOESector.Transportation, "HR", "001")
+MARINE_HFO_EXISTING = VehicleTechnology(
+    TransportClass.FreightMarine, Powertrain.HeavyFuelOil, True
+)
+
+
+@pytest.fixture
+def db() -> sqlite3.Connection:
+    """Base database with the rows canoe-base would have seeded"""
+    db = sqlite3.connect(":memory:")
+    db.executescript(get_sql_schema("4.0"))
+    db.executemany(
+        "INSERT INTO data_set (data_id) VALUES (?)",
+        [("TRPHR001",), ("TRPHRON001",), ("TRPHRQC001",)],
+    )
+    db.executemany("INSERT INTO region (region) VALUES (?)", [("ON",), ("QC",)])
+    db.executemany(
+        "INSERT INTO time_period (sequence, period, flag) VALUES (?, ?, ?)",
+        [
+            (0, 2015, "e"),
+            (1, 2020, "e"),
+            (2, 2025, "f"),
+            (3, 2030, "f"),
+            (4, 2035, "f"),
+        ],
+    )
+    return db
+
+
+def _offroad_technologies() -> list[VehicleTechnology]:
+    return [
+        t
+        for t in vehicle_technologies(RangeRepresentation.NewCapacityShares)
+        if not t.transport_class.is_road()
+    ]
+
+
+def _demands() -> pd.DataFrame:
+    """Dummy demands: 10 in every region and period, none for QC's marine freight"""
+    rows = [
+        (region, period, demand, 0.0 if (region, demand) == (QC, marine) else 10.0)
+        for marine in [TransportDemand.FreightMarine]
+        for region in REGIONS
+        for period in MODEL_PERIODS
+        for demand in TransportDemand
+    ]
+    return pd.DataFrame(rows, columns=["region", "period", "demand", "value"])
+
+
+def _dummy_parameters(technologies: list[VehicleTechnology]) -> VehicleParameters:
+    """
+    Simple dummy parameters (D7): an efficiency of 2 for every technology, region and
+    vintage; 5 units of existing capacity per existing vintage, but none of HFO ships
+    in Quebec; a lifetime of 30 years; for road vehicles, a capacity to activity of
+    1.3 and a capacity factor of 0.5; plug-in hybrids taking 60% of their fuel and
+    40% of electricity; an investment cost of 100 and a variable cost of 1 in every
+    period while alive.
+    """
+    road_classes = [c for c in TransportClass if c.is_road()]
+    plug_in_hybrids = [t for t in technologies if t.powertrain.is_plug_in_hybrid()]
+
+    def keys(technology: VehicleTechnology) -> list[tuple]:
+        vintages = EXISTING_PERIODS if technology.existing else MODEL_PERIODS
+        return [
+            (region, technology.transport_class, technology.powertrain, vintage)
+            for region in REGIONS
+            for vintage in vintages
+        ]
+
+    columns = ["region", "transport_class", "powertrain", "vintage"]
+    all_keys = [k for t in technologies for k in keys(t)]
+    existing_keys = [k for t in technologies if t.existing for k in keys(t)]
+    new_keys = [k for t in technologies if not t.existing for k in keys(t)]
+    no_marine_hfo_in_qc = (
+        QC,
+        MARINE_HFO_EXISTING.transport_class,
+        MARINE_HFO_EXISTING.powertrain,
+    )
+    return VehicleParameters(
+        efficiency=pd.DataFrame(
+            [(*k, 2.0) for k in all_keys], columns=[*columns, "efficiency"]
+        ),
+        existing_capacity=pd.DataFrame(
+            [(*k, 0.0 if k[:3] == no_marine_hfo_in_qc else 5.0) for k in existing_keys],
+            columns=[*columns, "capacity"],
+        ),
+        lifetime=pd.DataFrame(
+            [
+                (region, transport_class, LIFETIME)
+                for region in REGIONS
+                for transport_class in TransportClass
+            ],
+            columns=["region", "transport_class", "lifetime"],
+        ),
+        capacity_to_activity=pd.DataFrame(
+            [(region, c, 1.3) for region in REGIONS for c in road_classes],
+            columns=["region", "transport_class", "capacity_to_activity"],
+        ),
+        capacity_factor=pd.DataFrame(
+            [(region, c, 0.5) for region in REGIONS for c in road_classes],
+            columns=["region", "transport_class", "factor"],
+        ),
+        input_split=pd.DataFrame(
+            [
+                (region, t.transport_class, t.powertrain, period, fuel, share)
+                for t in plug_in_hybrids
+                for region in REGIONS
+                for period in MODEL_PERIODS
+                for fuel, share in zip(t.powertrain.fuels(), [0.6, 0.4], strict=True)
+            ],
+            columns=[
+                "region",
+                "transport_class",
+                "powertrain",
+                "period",
+                "fuel",
+                "share",
+            ],
+        ),
+        investment_cost=pd.DataFrame(
+            [(*k, 100.0) for k in new_keys], columns=[*columns, "cost"]
+        ),
+        variable_cost=pd.DataFrame(
+            [
+                (*k, period, 1.0)
+                for k in all_keys
+                for period in MODEL_PERIODS
+                if k[3] <= period < k[3] + LIFETIME
+            ],
+            columns=[*columns, "period", "cost"],
+        ),
+        efficiency_notes="dummy efficiency",
+        existing_capacity_notes="dummy stock",
+        lifetime_notes="dummy lifetime",
+        capacity_to_activity_notes="dummy capacity to activity",
+        capacity_factor_notes="dummy capacity factor",
+        input_split_notes="dummy input split",
+        investment_cost_notes="dummy investment cost",
+        variable_cost_notes="dummy variable cost",
+    )
+
+
+def _offroad_entities() -> TransportationEntities:
+    demands = [
+        build_demand(
+            demand, _demands(), REGIONS, MODEL_PERIODS, "dummy demand", DATA_ID
+        )
+        for demand in [
+            *(c.demand() for c in TransportClass.offroad_modes()),
+            TransportDemand.OffRoad,
+        ]
+    ]
+    technologies = _offroad_technologies()
+    return TransportationEntities(
+        demands=[d for d in demands if d is not None],
+        vehicles=build_vehicle_technologies(
+            technologies,
+            _dummy_parameters(technologies),
+            REGIONS,
+            EXISTING_PERIODS,
+            MODEL_PERIODS,
+            DATA_ID,
+        ),
+        offroad_energy=build_offroad_energy(REGIONS, MODEL_PERIODS, DATA_ID),
+        data_id=DATA_ID,
+    )
+
+
+def _existing_road_technologies() -> list[VehicleTechnology]:
+    return [
+        t
+        for t in vehicle_technologies(RangeRepresentation.NewCapacityShares)
+        if t.transport_class.is_road() and t.existing
+    ]
+
+
+def _road_entities(technologies: list[VehicleTechnology]) -> TransportationEntities:
+    """The road demands and `technologies`, with dummy parameters"""
+    demands = [
+        build_demand(
+            c.demand(), _demands(), REGIONS, MODEL_PERIODS, "dummy demand", DATA_ID
+        )
+        for c in TransportClass
+        if c.is_road()
+    ]
+    return TransportationEntities(
+        demands=[d for d in demands if d is not None],
+        vehicles=build_vehicle_technologies(
+            technologies,
+            _dummy_parameters(technologies),
+            REGIONS,
+            EXISTING_PERIODS,
+            MODEL_PERIODS,
+            DATA_ID,
+        ),
+        offroad_energy=None,
+        data_id=DATA_ID,
+    )
+
+
+def _existing_road_entities() -> TransportationEntities:
+    return _road_entities(_existing_road_technologies())
+
+
+def _new_road_technologies(ranges: RangeRepresentation) -> list[VehicleTechnology]:
+    return [
+        t
+        for t in vehicle_technologies(ranges)
+        if t.transport_class.is_road() and not t.existing
+    ]
+
+
+def _all_entities(ranges: RangeRepresentation) -> TransportationEntities:
+    """Every demand and technology of the catalog, with dummy parameters"""
+    demands = [
+        build_demand(d, _demands(), REGIONS, MODEL_PERIODS, "dummy demand", DATA_ID)
+        for d in TransportDemand
+    ]
+    technologies = vehicle_technologies(ranges)
+    return TransportationEntities(
+        demands=[d for d in demands if d is not None],
+        vehicles=build_vehicle_technologies(
+            technologies,
+            _dummy_parameters(technologies),
+            REGIONS,
+            EXISTING_PERIODS,
+            MODEL_PERIODS,
+            DATA_ID,
+        ),
+        offroad_energy=build_offroad_energy(REGIONS, MODEL_PERIODS, DATA_ID),
+        data_id=DATA_ID,
+    )
+
+
+class TestDemand:
+    def test_positive_demand_in_its_units(self, db: sqlite3.Connection):
+        entity = build_demand(
+            TransportDemand.FreightMarine,
+            _demands(),
+            REGIONS,
+            MODEL_PERIODS,
+            "dummy demand",
+            DATA_ID,
+        )
+        assert entity is not None
+        entity.build(db)
+
+        assert db.execute("SELECT name, flag, units FROM commodity").fetchall() == [
+            ("T_D_TKM_HDV_WT", "d", "billion tonne-km")
+        ]
+        assert db.execute(
+            "SELECT region, period, demand, units, data_id FROM demand"
+        ).fetchall() == [
+            ("ON", 2025, 10.0, "billion tonne-km", "TRPHRON001"),
+            ("ON", 2030, 10.0, "billion tonne-km", "TRPHRON001"),
+        ]
+
+    def test_none_without_demand(self):
+        demands = _demands().assign(value=0.0)
+        assert (
+            build_demand(
+                TransportDemand.Cars, demands, REGIONS, MODEL_PERIODS, "", DATA_ID
+            )
+            is None
+        )
+
+
+class TestOffroad:
+    def test_every_technology_of_the_catalog(self, db: sqlite3.Connection):
+        _offroad_entities().build(db)
+
+        technologies = {
+            row[0] for row in db.execute("SELECT tech FROM technology").fetchall()
+        }
+        assert technologies == {t.name() for t in _offroad_technologies()} | {"T_OFF"}
+        assert db.execute(
+            "SELECT DISTINCT annual, unlim_cap FROM technology WHERE tech != 'T_OFF'"
+        ).fetchall() == [(1, 0)]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    def test_existing_capacity_and_investment_costs(self, db: sqlite3.Connection):
+        _offroad_entities().build(db)
+
+        existing = db.execute(
+            "SELECT DISTINCT tech, vintage, units FROM existing_capacity "
+            + "WHERE tech LIKE '%HDV_RF%' ORDER BY tech, vintage"
+        ).fetchall()
+        assert existing == [
+            ("T_HDV_RF_DSL-EXS", 2015, "billion tonne-km/y"),
+            ("T_HDV_RF_DSL-EXS", 2020, "billion tonne-km/y"),
+        ]
+        invested = db.execute(
+            "SELECT DISTINCT tech, units FROM cost_invest "
+            + "WHERE tech LIKE '%HDV_RF%' ORDER BY tech"
+        ).fetchall()
+        assert invested == [
+            ("T_HDV_RF_DSL-NEW", "M$/billion tonne-km/y"),
+            ("T_HDV_RF_H2-NEW", "M$/billion tonne-km/y"),
+            ("T_HDV_RF_LNG-NEW", "M$/billion tonne-km/y"),
+        ]
+
+    def test_hydrogen_trains_take_station_hydrogen(self, db: sqlite3.Connection):
+        _offroad_entities().build(db)
+
+        assert db.execute(
+            "SELECT DISTINCT input_comm, output_comm FROM efficiency "
+            + "WHERE tech = 'T_HDV_RICP_H2-NEW'"
+        ).fetchall() == [("T_h2_mhdv", "T_D_PKM_HDV_R")]
+        assert db.execute(
+            "SELECT flag FROM commodity WHERE name = 'T_h2_mhdv'"
+        ).fetchall() == [("p",)]
+
+    def test_offroad_energy_is_a_diesel_pass_through(self, db: sqlite3.Connection):
+        _offroad_entities().build(db)
+
+        assert db.execute(
+            "SELECT annual, unlim_cap FROM technology WHERE tech = 'T_OFF'"
+        ).fetchall() == [(1, 1)]
+        assert db.execute(
+            "SELECT DISTINCT input_comm, output_comm, efficiency, units "
+            + "FROM efficiency WHERE tech = 'T_OFF'"
+        ).fetchall() == [("T_dsl", "T_D_PJ_OFF", 1.0, "PJ/PJ")]
+
+    def test_fuel_imports(self):
+        imports = {f.fuel: f.provinces for f in _offroad_entities().fuel_imports()}
+        assert set(imports) == {
+            CANOEFuel.JetFuel,
+            CANOEFuel.SyntheticJetFuel,
+            CANOEFuel.Diesel,
+            CANOEFuel.LiquifiedNaturalGas,
+            CANOEFuel.MarineDieselOil,
+            CANOEFuel.HeavyFuelOil,
+        }
+        assert imports[CANOEFuel.HeavyFuelOil] == (ON, QC)  # new HFO ships in QC
+
+    def test_existing_left_out_of_regions_without_stock(self):
+        technologies = _offroad_technologies()
+        entity = build_vehicle_technology(
+            MARINE_HFO_EXISTING,
+            _dummy_parameters(technologies),
+            REGIONS,
+            EXISTING_PERIODS,
+            MODEL_PERIODS,
+            DATA_ID,
+        )
+        assert entity is not None
+        assert entity.input_regions("T_hfo") == [ON]
+
+    def test_a_lifetime_is_required(self):
+        technologies = _offroad_technologies()
+        parameters = _dummy_parameters(technologies)
+        parameters = replace(parameters, lifetime=parameters.lifetime.iloc[:0])
+        with pytest.raises(ValueError, match="T_HDV_AJP_JTF-EXS: no lifetime"):
+            build_vehicle_technologies(
+                technologies,
+                parameters,
+                REGIONS,
+                EXISTING_PERIODS,
+                MODEL_PERIODS,
+                DATA_ID,
+            )
+
+
+class TestExistingRoad:
+    def test_every_technology_of_the_catalog(self, db: sqlite3.Connection):
+        _existing_road_entities().build(db)
+
+        technologies = {
+            row[0] for row in db.execute("SELECT tech FROM technology").fetchall()
+        }
+        assert technologies == {t.name() for t in _existing_road_technologies()}
+        assert db.execute("SELECT COUNT(*) FROM cost_invest").fetchone() == (0,)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    def test_capacity_in_vehicles(self, db: sqlite3.Connection):
+        _existing_road_entities().build(db)
+
+        assert db.execute(
+            "SELECT DISTINCT region, c2a, units "
+            + "FROM capacity_to_activity WHERE tech = 'T_LDV_C_GSL-EXS'"
+        ).fetchall() == [
+            ("ON", 1.3, "billion passenger-km/thousand vehicles.y"),
+            ("QC", 1.3, "billion passenger-km/thousand vehicles.y"),
+        ]
+        assert db.execute(
+            "SELECT DISTINCT units FROM existing_capacity"
+        ).fetchall() == [("thousand vehicles",)]
+
+    def test_exact_capacity_factor_in_every_vintage(self, db: sqlite3.Connection):
+        _existing_road_entities().build(db)
+
+        assert db.execute(
+            "SELECT region, vintage, output_comm, operator, factor "
+            + "FROM limit_annual_capacity_factor WHERE tech_or_group = 'T_HDV_T_DSL-EXS' "
+            + "ORDER BY region, vintage"
+        ).fetchall() == [
+            ("ON", 2015, "T_D_TKM_HDV_T", "e", 0.5),
+            ("ON", 2020, "T_D_TKM_HDV_T", "e", 0.5),
+            ("QC", 2015, "T_D_TKM_HDV_T", "e", 0.5),
+            ("QC", 2020, "T_D_TKM_HDV_T", "e", 0.5),
+        ]
+
+    def test_plug_in_hybrids_take_fuel_and_charger_electricity(
+        self, db: sqlite3.Connection
+    ):
+        _existing_road_entities().build(db)
+
+        assert db.execute(
+            "SELECT DISTINCT input_comm, efficiency FROM efficiency "
+            + "WHERE tech = 'T_LDV_C_GSL_PHEV-EXS' ORDER BY input_comm"
+        ).fetchall() == [("T_elc_ldv_chrg", 2.0), ("T_gsl", 2.0)]
+        assert db.execute(
+            "SELECT DISTINCT input_comm, operator, proportion "
+            + "FROM limit_tech_input_split_annual "
+            + "WHERE tech = 'T_LDV_C_GSL_PHEV-EXS' ORDER BY input_comm"
+        ).fetchall() == [("T_elc_ldv_chrg", "e", 0.4), ("T_gsl", "e", 0.6)]
+
+    def test_battery_electric_trucks_take_charger_electricity(
+        self, db: sqlite3.Connection
+    ):
+        _existing_road_entities().build(db)
+
+        assert db.execute(
+            "SELECT DISTINCT input_comm FROM efficiency WHERE tech = 'T_MDV_T_BEV-EXS'"
+        ).fetchall() == [("T_elc_mhdv_chrg",)]
+        assert db.execute(
+            "SELECT name, flag FROM commodity WHERE name LIKE 'T_elc%' ORDER BY name"
+        ).fetchall() == [("T_elc_ldv_chrg", "p"), ("T_elc_mhdv_chrg", "p")]
+
+    @pytest.mark.parametrize(
+        ("field", "message"),
+        [
+            ("capacity_to_activity", "T_LDV_C_GSL-EXS: no capacity to activity"),
+            ("capacity_factor", "T_LDV_C_GSL-EXS: no capacity factor"),
+            ("input_split", "T_LDV_C_GSL_PHEV-EXS: no input split"),
+        ],
+    )
+    def test_required_road_parameters(self, field: str, message: str):
+        technologies = _existing_road_technologies()
+        parameters = _dummy_parameters(technologies)
+        parameters = replace(parameters, **{field: getattr(parameters, field).iloc[:0]})
+        with pytest.raises(ValueError, match=message):
+            build_vehicle_technologies(
+                technologies,
+                parameters,
+                REGIONS,
+                EXISTING_PERIODS,
+                MODEL_PERIODS,
+                DATA_ID,
+            )
+
+
+class TestNewRoad:
+    @pytest.mark.parametrize("ranges", list(RangeRepresentation))
+    def test_every_technology_of_the_catalog(
+        self, db: sqlite3.Connection, ranges: RangeRepresentation
+    ):
+        technologies = _new_road_technologies(ranges)
+        _road_entities(technologies).build(db)
+
+        names = {row[0] for row in db.execute("SELECT tech FROM technology")}
+        assert names == {t.name() for t in technologies}
+        assert db.execute("SELECT COUNT(*) FROM existing_capacity").fetchone() == (0,)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    def test_buildable_in_the_model_periods(self, db: sqlite3.Connection):
+        _road_entities(
+            _new_road_technologies(RangeRepresentation.NewCapacityShares)
+        ).build(db)
+
+        assert db.execute(
+            "SELECT region, vintage, cost, units FROM cost_invest "
+            + "WHERE tech = 'T_LDV_C_BEV300-NEW' ORDER BY region, vintage"
+        ).fetchall() == [
+            ("ON", 2025, 100.0, "M$/thousand vehicles"),
+            ("ON", 2030, 100.0, "M$/thousand vehicles"),
+            ("QC", 2025, 100.0, "M$/thousand vehicles"),
+            ("QC", 2030, 100.0, "M$/thousand vehicles"),
+        ]
+        assert db.execute(
+            "SELECT DISTINCT vintage, operator, factor "
+            + "FROM limit_annual_capacity_factor "
+            + "WHERE tech_or_group = 'T_LDV_C_BEV300-NEW' ORDER BY vintage"
+        ).fetchall() == [(2025, "e", 0.5), (2030, "e", 0.5)]
+
+    def test_diesel_plug_in_hybrid_buses(self, db: sqlite3.Connection):
+        _road_entities(
+            _new_road_technologies(RangeRepresentation.NewCapacityShares)
+        ).build(db)
+
+        assert db.execute(
+            "SELECT DISTINCT input_comm, operator, proportion "
+            + "FROM limit_tech_input_split_annual "
+            + "WHERE tech = 'T_HDV_BT_DSL_PHEV-NEW' ORDER BY input_comm"
+        ).fetchall() == [("T_dsl", "e", 0.6), ("T_elc_mhdv_chrg", "e", 0.4)]
+
+    def test_fuel_cells_take_station_hydrogen(self, db: sqlite3.Connection):
+        _road_entities(
+            _new_road_technologies(RangeRepresentation.NewCapacityShares)
+        ).build(db)
+
+        assert db.execute(
+            "SELECT DISTINCT tech, input_comm FROM efficiency "
+            + "WHERE tech IN ('T_LDV_C_FCEV400-NEW', 'T_HDV_T_FCHEV-NEW') "
+            + "ORDER BY tech"
+        ).fetchall() == [
+            ("T_HDV_T_FCHEV-NEW", "T_h2_mhdv"),
+            ("T_LDV_C_FCEV400-NEW", "T_h2_ldv"),
+        ]
+
+
+class TestWholeCatalog:
+    @pytest.mark.parametrize("ranges", list(RangeRepresentation))
+    def test_builds_together(self, db: sqlite3.Connection, ranges: RangeRepresentation):
+        _all_entities(ranges).build(db)
+
+        names = {row[0] for row in db.execute("SELECT tech FROM technology")}
+        assert names == {t.name() for t in vehicle_technologies(ranges)} | {"T_OFF"}
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    def test_fuel_imports_without_infrastructure(self):
+        imports = _all_entities(RangeRepresentation.NewCapacityShares).fuel_imports()
+        # Electricity and hydrogen come with the chargers and H2 stations, step (d)
+        assert {f.fuel for f in imports} == {
+            CANOEFuel.Gasoline,
+            CANOEFuel.Diesel,
+            CANOEFuel.CompressedNaturalGas,
+            CANOEFuel.LiquifiedNaturalGas,
+            CANOEFuel.JetFuel,
+            CANOEFuel.SyntheticJetFuel,
+            CANOEFuel.MarineDieselOil,
+            CANOEFuel.HeavyFuelOil,
+        }
