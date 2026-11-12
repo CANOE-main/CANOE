@@ -112,6 +112,25 @@ class RegionVintagePeriodArray(LabeledArray):
         return self
 
 
+class RegionVintageAgeArray(LabeledArray):
+    """Values by region, vintage and age (years since the vintage), e.g. the share
+    of a vintage's capacity that survives at each age."""
+
+    def __init__(
+        self,
+        region: list[CANOEProvince],
+        vintage: list[int],
+        age: list[int],
+        fill: float = np.nan,
+    ):
+        coords = {
+            "region": region,
+            "vintage": vintage,
+            "age": age,
+        }
+        super().__init__(coords, fill)
+
+
 class RegionSeasonArray(LabeledArray):
     """Values by region and season (time slice season, e.g. a day `D001`)."""
 

@@ -28,6 +28,7 @@ from canoe_schema.v4_0 import (
     EmissionEmbodied,
     ExistingCapacity,
     LifetimeProcess,
+    LifetimeSurvivalCurve,
     LifetimeTech,
     LimitActivity,
     LimitAnnualCapacityFactor,
@@ -49,6 +50,7 @@ from canoe.canoe_objects.array_types import (
     RegionPeriodArray,
     RegionSeasonArray,
     RegionSeasonTodArray,
+    RegionVintageAgeArray,
     RegionVintageArray,
     RegionVintagePeriodArray,
     RegionVintageSeasonArray,
@@ -144,6 +146,9 @@ class TechnologyEntity:
     - emission factors for commodities that are not inputs, or for a (region, vintage)
       without efficiency for that input
     - embodied emissions for a (region, vintage) without any efficiency
+    - survival curves for a (region, vintage) without any efficiency or with a process
+      lifetime, or breaking Temoa's rules (1 at age 0, never increasing, positive
+      until they end at 0)
     - a storage duration or seasonal storage on a technology that is not storage
     - reserve capacity derates on a technology not in the reserve, or for a
       (region, vintage) without any efficiency
@@ -251,6 +256,7 @@ class TechnologyEntity:
         self.input_splits: dict[str, InputSplit] = {}
         self.lifetime: Parameter[RegionalValuesArray] | None = None
         self.process_lifetime: Parameter[RegionVintageArray] | None = None
+        self.survival_curve: Parameter[RegionVintageAgeArray] | None = None
         self.capacity_to_activity: Parameter[RegionalValuesArray] | None = None
         self.existing_capacity: Parameter[RegionVintageArray] | None = None
         self.investment_cost: Parameter[RegionVintageArray] | None = None
@@ -565,6 +571,81 @@ class TechnologyEntity:
             lifetimes, ParameterMetadata(notes, reference_code, data_quality, units)
         )
         return self
+
+    def with_survival_curve(
+        self,
+        fractions: RegionVintageAgeArray,
+        notes: str | None = None,
+        data_quality: DataQualityProfile | None = None,
+        reference_code: str | None = None,
+    ):
+        """
+        Retire the capacity of each vintage gradually: the share that survives at each
+        age, instead of all of it at the end of a fixed lifetime.
+
+        Writes `lifetime_survival_curve`: one row per (region, vintage, age) with a
+        value, at the year `vintage + age` (Temoa interpolates the years between two
+        rows). Each curve must start at 1 at age 0, never increase, stay positive and
+        end at 0; the age where it ends is the vintage's lifetime, written to
+        `lifetime_process` with the same metadata. So the vintages with a curve can't
+        also have a process lifetime (see `with_lifetime_process`); other vintages keep
+        the technology's lifetime.
+
+        Parameters
+        ----------
+        fractions : RegionVintageAgeArray
+            Share (0-1) of the vintage's capacity that survives at each age, by region
+            and vintage (existing vintages too).
+
+        Examples
+        --------
+        Cars that all survive their first 10 years, half of them 15 and none 20:
+
+        >>> from canoe.common import CANOESector
+        >>> regions = [CANOEProvince.ONTARIO]
+        >>> curve = RegionVintageAgeArray(regions, [2025], [0, 10, 15, 20])
+        >>> curve.set_block(
+        ...     [1.0, 1.0, 0.5, 0.0], ["age"], region=CANOEProvince.ONTARIO, vintage=2025
+        ... )
+        >>> car = (
+        ...     TechnologyEntity(
+        ...         "C_CAR", "C_D_DOC", DatasetIdentifier(CANOESector.Commercial, "DOC", "001")
+        ...     )
+        ...     .with_efficiency("C_elc", RegionVintageArray(regions, [2025], fill=1.0))
+        ...     .with_survival_curve(curve)
+        ... )
+        >>> car.build(db)
+        >>> db.execute(
+        ...     "SELECT region, period, vintage, fraction FROM lifetime_survival_curve"
+        ... ).fetchall()
+        [('ON', 2025, 2025, 1.0), ('ON', 2035, 2025, 1.0), ('ON', 2040, 2025, 0.5), ('ON', 2045, 2025, 0.0)]
+        >>> db.execute("SELECT vintage, lifetime FROM lifetime_process").fetchall()
+        [(2025, 20.0)]
+
+        A curve that doesn't reach 0 has no end of life:
+
+        >>> curve = RegionVintageAgeArray(regions, [2025], [0, 10], fill=1.0)
+        >>> car.with_survival_curve(curve).validate()
+        Traceback (most recent call last):
+        ...
+        ValueError: Technology C_CAR: survival curve at Ontario, 2025 ends at 1.0 instead of 0
+        """
+        self.survival_curve = Parameter(
+            fractions, ParameterMetadata(notes, reference_code, data_quality)
+        )
+        return self
+
+    def _survival_curves(
+        self,
+    ) -> dict[tuple[CANOEProvince, int], list[tuple[int, float]]]:
+        """(region, vintage) -> its survival curve, as (age, fraction) sorted by age"""
+        curves: dict[tuple[CANOEProvince, int], list[tuple[int, float]]] = {}
+        if self.survival_curve is None:
+            return curves
+        for record in self.survival_curve.values.to_records():
+            key = (record["region"], record["vintage"])
+            curves.setdefault(key, []).append((int(record["age"]), record["value"]))
+        return {key: sorted(curve) for key, curve in curves.items()}
 
     def with_capacity_to_activity(
         self,
@@ -1301,6 +1382,7 @@ class TechnologyEntity:
                 for (o, operator), limit in self.capacity_factor_limits.items()
             },
             "process lifetime": self.process_lifetime,
+            "survival curve": self.survival_curve,
             "storage duration": self.storage_duration,
             **{
                 f"activity limit ({operator})": limit
@@ -1508,8 +1590,57 @@ class TechnologyEntity:
                         + f"at {record['region']}, {record['vintage']}"
                     )
 
-        # Fixed and variable costs only while the vintage is alive (the process
-        # lifetime of the vintage where set, else the technology lifetime)
+        # Survival curves: 1 at age 0, never increasing, positive until they end at 0
+        # (Temoa's rules); their end is the vintage's lifetime, so no process lifetime
+        curves = self._survival_curves()
+        process_lifetime_cells = (
+            {
+                (r["region"], r["vintage"])
+                for r in self.process_lifetime.values.to_records()
+            }
+            if self.process_lifetime
+            else set()
+        )
+        for (region, vintage), curve in curves.items():
+            where = f"at {region}, {vintage}"
+            if (region, vintage) not in efficiency_cells:
+                raise ValueError(
+                    f"Technology {self.name}: survival curve without efficiency {where}"
+                )
+            if (region, vintage) in process_lifetime_cells:
+                raise ValueError(
+                    f"Technology {self.name}: survival curve and process lifetime "
+                    + f"{where}; the curve sets the lifetime"
+                )
+            first_age, first_fraction = curve[0]
+            if first_age != 0 or first_fraction != 1:
+                raise ValueError(
+                    f"Technology {self.name}: survival curve {where} starts at "
+                    + f"{first_fraction} at age {first_age} instead of 1 at age 0"
+                )
+            last_age, last_fraction = curve[-1]
+            if last_fraction != 0:
+                raise ValueError(
+                    f"Technology {self.name}: survival curve {where} ends at "
+                    + f"{last_fraction} instead of 0"
+                )
+            for (age, fraction), (_, previous) in zip(curve[1:], curve[:-1]):
+                # Temoa's tolerance
+                if fraction - previous > 1e-4:
+                    raise ValueError(
+                        f"Technology {self.name}: survival curve {where} increases "
+                        + f"at age {age} ({previous} to {fraction})"
+                    )
+                # Temoa ends the curve at its first value below 1e-4
+                if fraction < 1e-4 and age != last_age:
+                    raise ValueError(
+                        f"Technology {self.name}: survival curve {where} reaches 0 at "
+                        + f"age {age}, before its last age {last_age}"
+                    )
+
+        # Fixed and variable costs only while the vintage is alive (the end of its
+        # survival curve or its process lifetime where set, else the technology
+        # lifetime)
         lifetimes: dict[CANOEProvince, float] = (
             {
                 r["region"]: np.round(r["value"])
@@ -1525,7 +1656,7 @@ class TechnologyEntity:
             }
             if self.process_lifetime
             else {}
-        )
+        ) | {key: curve[-1][0] for key, curve in curves.items()}
         period_parameters = {
             "fixed cost": self.fixed_cost,
             "variable cost": self.variable_cost,
@@ -1634,6 +1765,48 @@ class TechnologyEntity:
             ]
             sql, params = LifetimeProcess.bulk_insert_or_ignore_sql(
                 process_lifetimes, include_nulls=True
+            )
+            db_conn.executemany(sql, params)
+
+        # Survival curves, at the year of each age, and the lifetimes they set
+        if self.survival_curve:
+            meta = self.survival_curve.metadata
+            survival_curves = [
+                LifetimeSurvivalCurve(
+                    region=row["region"].short(),
+                    period=row["vintage"] + int(row["age"]),
+                    tech=self.name,
+                    vintage=row["vintage"],
+                    fraction=row["value"],
+                    notes=options.notes(meta, i),
+                    data_source=options.reference(meta, i),
+                    data_id=options.dataset_code(row["region"]),
+                    **options.data_quality(meta, i),
+                )
+                for i, row in enumerate(self.survival_curve.values.to_records())
+            ]
+            sql, params = LifetimeSurvivalCurve.bulk_insert_or_ignore_sql(
+                survival_curves, include_nulls=True
+            )
+            db_conn.executemany(sql, params)
+            curve_lifetimes = [
+                LifetimeProcess(
+                    region=region.short(),
+                    tech=self.name,
+                    vintage=vintage,
+                    lifetime=curve[-1][0],
+                    units="year",
+                    notes=options.notes(meta, i),
+                    data_source=options.reference(meta, i),
+                    data_id=options.dataset_code(region),
+                    **options.data_quality(meta, i),
+                )
+                for i, ((region, vintage), curve) in enumerate(
+                    self._survival_curves().items()
+                )
+            ]
+            sql, params = LifetimeProcess.bulk_insert_or_ignore_sql(
+                curve_lifetimes, include_nulls=True
             )
             db_conn.executemany(sql, params)
 
