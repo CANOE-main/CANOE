@@ -121,7 +121,7 @@ class TestCatalog:
             assert "T_elc" not in inputs
             assert "T_h2" not in inputs
             light = technology.transport_class.is_light_duty()
-            if technology.powertrain.fuel() is CANOEFuel.Electricity:
+            if technology.powertrain.fuels() == [CANOEFuel.Electricity]:
                 expected = (
                     Infrastructure.LightDutyChargers
                     if light

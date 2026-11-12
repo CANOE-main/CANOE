@@ -15,10 +15,11 @@ from dataclasses import dataclass
 from sqlite3 import Connection
 
 import pandas as pd
-from canoe_schema.v4_0 import CommodityTypeCode
+from canoe_schema.v4_0 import CommodityTypeCode, OperatorCode
 
 from canoe.canoe_objects.array_types import (
     RegionalValuesArray,
+    RegionPeriodArray,
     RegionVintageArray,
     RegionVintagePeriodArray,
 )
@@ -31,6 +32,8 @@ from canoe.common.naming import DatasetIdentifier, get_fuel_commodity_in_sector
 
 from .technology_catalog import (
     Infrastructure,
+    Powertrain,
+    TransportClass,
     TransportDemand,
     VehicleTechnology,
     offroad_technology_name,
@@ -80,42 +83,89 @@ class VehicleParameters:
     """
     Parameters of vehicle technologies (any number of them), one long frame per
     parameter, and the notes of each parameter's rows. Every frame has the columns
-    `region` (`CANOEProvince`), `transport_class` (`TransportClass`) and, but for
-    `lifetime`, `powertrain` (`Powertrain`) and `vintage`. Rows of existing vintages
-    belong to the existing technologies (`-EXS`), rows of model periods to the new
-    ones (`-NEW`).
+    `region` (`CANOEProvince`) and `transport_class` (`TransportClass`); those by
+    technology also `powertrain` (`Powertrain`) and `vintage`. Rows of existing
+    vintages belong to the existing technologies (`-EXS`), rows of model periods to
+    the new ones (`-NEW`).
 
     Parameters
     ----------
     efficiency : pd.DataFrame
-        Column `efficiency`: activity (in the demand units of the class) per PJ of
-        input.
+        By technology, column `efficiency`: activity (in the demand units of the
+        class) per PJ of input, the same for every input.
     existing_capacity : pd.DataFrame
-        Column `capacity`, in the capacity units of the class (see
+        By technology, column `capacity`, in the capacity units of the class (see
         `TransportClass.capacity_units`); existing vintages only.
     lifetime : pd.DataFrame
-        Columns `region`, `transport_class` and `lifetime` (years), the same for every
-        powertrain, existing and new.
+        By class, column `lifetime` (years), the same for every powertrain, existing
+        and new.
+    capacity_to_activity : pd.DataFrame
+        By class, column `capacity_to_activity`: activity per unit of capacity and
+        year (road vehicles: per thousand vehicles). Required for road vehicles;
+        without rows, other classes get Temoa's default (1).
+    capacity_factor : pd.DataFrame
+        By class, column `factor` (0-1): the exact share of the yearly
+        capacity-to-activity the vehicles deliver, the same for every powertrain and
+        vintage. Required for road vehicles.
+    input_split : pd.DataFrame
+        Columns `region`, `transport_class`, `powertrain`, `period`, `fuel`
+        (`CANOEFuel`) and `share` (0-1): the exact annual share of each fuel in the
+        inputs of powertrains with several fuels (plug-in hybrids), which require
+        it, in the model periods.
     investment_cost : pd.DataFrame
-        Column `cost`: M$ per unit of capacity; model periods only.
+        By technology, column `cost`: M$ per unit of capacity; model periods only.
     variable_cost : pd.DataFrame
-        Columns `period` and `cost`: M$ per unit of activity; periods while the
-        vintage is alive. A technology without rows has no variable cost.
-    efficiency_notes, existing_capacity_notes, lifetime_notes, investment_cost_notes,
-    variable_cost_notes : str
+        By technology, columns `period` and `cost`: M$ per unit of activity; periods
+        while the vintage is alive. A technology without rows has no variable cost.
+    efficiency_notes, existing_capacity_notes, lifetime_notes,
+    capacity_to_activity_notes, capacity_factor_notes, input_split_notes,
+    investment_cost_notes, variable_cost_notes : str
         Notes of the rows of each parameter.
     """
 
     efficiency: pd.DataFrame
     existing_capacity: pd.DataFrame
     lifetime: pd.DataFrame
+    capacity_to_activity: pd.DataFrame
+    capacity_factor: pd.DataFrame
+    input_split: pd.DataFrame
     investment_cost: pd.DataFrame
     variable_cost: pd.DataFrame
     efficiency_notes: str
     existing_capacity_notes: str
     lifetime_notes: str
+    capacity_to_activity_notes: str
+    capacity_factor_notes: str
+    input_split_notes: str
     investment_cost_notes: str
     variable_cost_notes: str
+
+
+# NOTE: enum columns are filtered with `isin` (see `build_demand`)
+def rows_of_class(frame: pd.DataFrame, transport_class: TransportClass) -> pd.DataFrame:
+    """Rows of `frame` of `transport_class`."""
+    return frame.loc[frame["transport_class"].isin([transport_class])]
+
+
+def rows_of_powertrain(
+    frame: pd.DataFrame, transport_class: TransportClass, powertrain: Powertrain
+) -> pd.DataFrame:
+    """Rows of `frame` of `powertrain` in `transport_class`, any vintage."""
+    frame = rows_of_class(frame, transport_class)
+    return frame.loc[frame["powertrain"].isin([powertrain])]
+
+
+def rows_of_technology(
+    frame: pd.DataFrame, technology: VehicleTechnology, vintages: list[int]
+) -> pd.DataFrame:
+    """Rows of `frame` of `technology` (its class and powertrain) in `vintages`."""
+    frame = rows_of_powertrain(frame, technology.transport_class, technology.powertrain)
+    return frame.loc[frame["vintage"].isin(vintages)]
+
+
+def rows_in_regions(frame: pd.DataFrame, regions: list[CANOEProvince]) -> pd.DataFrame:
+    """Rows of `frame` in `regions`."""
+    return frame.loc[frame["region"].isin(regions)]
 
 
 def build_vehicle_technology(
@@ -129,7 +179,10 @@ def build_vehicle_technology(
     """
     The vehicle technology `technology`: annual, with limited capacity and a
     lifetime, taking each of its inputs (see `VehicleTechnology.input_commodities`)
-    with the same efficiency.
+    with the same efficiency. Road vehicles also have a capacity to activity
+    (capacity in thousand vehicles) and an exact annual capacity factor in every
+    vintage; powertrains with several fuels (plug-in hybrids) an exact annual split
+    of their inputs.
 
     An existing technology has the existing vintages and is written in the regions
     where it has existing capacity; a new technology has the model periods as
@@ -142,28 +195,23 @@ def build_vehicle_technology(
       Not modified.
     - existing_periods: vintages of the existing technologies
     - model_periods: vintages of the new technologies, and periods of the variable
-      costs
+      costs and input splits
 
     Raises
     ------
     ValueError
-        If the technology has no lifetime in its regions (Temoa would silently use
-        its default lifetime).
+        If, in its regions, the technology has no lifetime (Temoa would silently use
+        its default lifetime), a road vehicle no capacity to activity or capacity
+        factor, or a powertrain with several fuels no input split.
     """
     transport_class = technology.transport_class
     vintages = existing_periods if technology.existing else model_periods
 
-    # NOTE: enum columns are filtered with `isin` (see `build_demand`)
-    def rows_of(frame: pd.DataFrame) -> pd.DataFrame:
-        return frame.loc[
-            frame["transport_class"].isin([transport_class])
-            & frame["powertrain"].isin([technology.powertrain])
-            & frame["vintage"].isin(vintages)
-        ]
-
-    efficiency = rows_of(parameters.efficiency)
+    efficiency = rows_of_technology(parameters.efficiency, technology, vintages)
     if technology.existing:
-        capacity = rows_of(parameters.existing_capacity)
+        capacity = rows_of_technology(
+            parameters.existing_capacity, technology, vintages
+        )
         capacity = capacity.loc[capacity["capacity"] > 0]
         present = set(capacity["region"])
     else:
@@ -173,18 +221,40 @@ def build_vehicle_technology(
     if not regions:
         return None
 
-    def in_regions(frame: pd.DataFrame) -> pd.DataFrame:
-        return frame.loc[frame["region"].isin(regions)]
-
-    efficiency = in_regions(efficiency)
-    lifetime = in_regions(
-        parameters.lifetime.loc[
-            parameters.lifetime["transport_class"].isin([transport_class])
-        ]
+    efficiency = rows_in_regions(efficiency, regions)
+    lifetime = rows_in_regions(
+        rows_of_class(parameters.lifetime, transport_class), regions
     )
-    if lifetime.empty:
-        raise ValueError(f"{technology.name()}: no lifetime")
-    variable_cost = in_regions(rows_of(parameters.variable_cost))
+    capacity_to_activity = rows_in_regions(
+        rows_of_class(parameters.capacity_to_activity, transport_class), regions
+    )
+    capacity_factor = rows_in_regions(
+        rows_of_class(parameters.capacity_factor, transport_class), regions
+    )
+    input_split = rows_in_regions(
+        rows_of_powertrain(
+            parameters.input_split, transport_class, technology.powertrain
+        ),
+        regions,
+    )
+    variable_cost = rows_in_regions(
+        rows_of_technology(parameters.variable_cost, technology, vintages), regions
+    )
+    fuels = technology.powertrain.fuels()
+    # Several inputs need a split, or the model would choose the mix
+    several_fuels = len(fuels) > 1
+    missing = [
+        name
+        for name, frame, required in [
+            ("lifetime", lifetime, True),
+            ("capacity to activity", capacity_to_activity, transport_class.is_road()),
+            ("capacity factor", capacity_factor, transport_class.is_road()),
+            ("input split", input_split, several_fuels),
+        ]
+        if required and frame.empty
+    ]
+    if missing:
+        raise ValueError(f"{technology.name()}: no {', '.join(missing)}")
 
     demand = transport_class.demand()
     capacity_units = transport_class.capacity_units()
@@ -216,6 +286,34 @@ def build_vehicle_technology(
         ),
         notes=parameters.lifetime_notes,
     )
+    if not capacity_to_activity.empty:
+        entity = entity.with_capacity_to_activity(
+            RegionalValuesArray(regions).fill_from_df(
+                capacity_to_activity, dims=["region"], value_col="capacity_to_activity"
+            ),
+            notes=parameters.capacity_to_activity_notes,
+            units=f"{demand.units()}/{capacity_units}.y",
+        )
+    if not capacity_factor.empty:
+        entity = entity.with_limit_annual_capacity_factor(
+            # Without a vintage, the factor is broadcast to every vintage
+            RegionVintageArray(regions, vintages).fill_from_df(
+                capacity_factor, dims=["region"], value_col="factor"
+            ),
+            operator=OperatorCode.E,
+            notes=parameters.capacity_factor_notes,
+        )
+    for fuel in fuels if several_fuels else []:
+        entity = entity.with_input_split(
+            technology.input_commodity(fuel),
+            RegionPeriodArray(regions, model_periods).fill_from_df(
+                input_split.loc[input_split["fuel"].isin([fuel])],
+                dims=["region", "period"],
+                value_col="share",
+            ),
+            operator=OperatorCode.E,
+            notes=parameters.input_split_notes,
+        )
     if capacity is not None:
         entity = entity.with_existing_capacity(
             RegionVintageArray(regions, vintages).fill_from_df(
@@ -227,7 +325,12 @@ def build_vehicle_technology(
     else:
         entity = entity.with_investment_cost(
             RegionVintageArray(regions, vintages).fill_from_df(
-                in_regions(rows_of(parameters.investment_cost)),
+                rows_in_regions(
+                    rows_of_technology(
+                        parameters.investment_cost, technology, vintages
+                    ),
+                    regions,
+                ),
                 dims=["region", "vintage"],
                 value_col="cost",
             ),

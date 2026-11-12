@@ -174,46 +174,49 @@ class Powertrain(StrEnum):
     FuelCellHybrid = "FCHEV"
     """Fuel cell hybrid electric vehicle (trucks, buses)."""
 
-    def fuel(self) -> CANOEFuel:
+    def fuels(self) -> list[CANOEFuel]:
         """
-        Fuel the powertrain runs on (the combustion fuel for plug-in hybrids).
+        Fuels the powertrain runs on: one, or for plug-in hybrids their combustion
+        fuel and electricity.
 
-        >>> Powertrain.GasolinePlugInHybrid35.fuel().value
-        'GSL'
+        >>> [f.value for f in Powertrain.GasolinePlugInHybrid35.fuels()]
+        ['GSL', 'ELC']
+        >>> [f.value for f in Powertrain.BatteryElectric300.fuels()]
+        ['ELC']
         """
         P = Powertrain
         F = CANOEFuel
         fuels = {
-            P.Gasoline: F.Gasoline,
-            P.Diesel: F.Diesel,
-            P.CompressedNaturalGas: F.CompressedNaturalGas,
-            P.LiquefiedNaturalGas: F.LiquifiedNaturalGas,
-            P.JetFuel: F.JetFuel,
-            P.SyntheticJetFuel: F.SyntheticJetFuel,
-            P.MarineDieselOil: F.MarineDieselOil,
-            P.HeavyFuelOil: F.HeavyFuelOil,
-            P.Hydrogen: F.Hydrogen,
-            P.GasolineHybrid: F.Gasoline,
-            P.DieselHybrid: F.Diesel,
-            P.GasolinePlugInHybrid: F.Gasoline,
-            P.GasolinePlugInHybrid35: F.Gasoline,
-            P.GasolinePlugInHybrid50: F.Gasoline,
-            P.GasolinePlugInHybridArchetype: F.Gasoline,
-            P.DieselPlugInHybrid: F.Diesel,
-            P.BatteryElectric: F.Electricity,
-            P.BatteryElectric150: F.Electricity,
-            P.BatteryElectric200: F.Electricity,
-            P.BatteryElectric300: F.Electricity,
-            P.BatteryElectric400: F.Electricity,
-            P.BatteryElectricArchetype: F.Electricity,
-            P.FuelCell: F.Hydrogen,
-            P.FuelCell400: F.Hydrogen,
-            P.FuelCellHybrid: F.Hydrogen,
+            P.Gasoline: [F.Gasoline],
+            P.Diesel: [F.Diesel],
+            P.CompressedNaturalGas: [F.CompressedNaturalGas],
+            P.LiquefiedNaturalGas: [F.LiquifiedNaturalGas],
+            P.JetFuel: [F.JetFuel],
+            P.SyntheticJetFuel: [F.SyntheticJetFuel],
+            P.MarineDieselOil: [F.MarineDieselOil],
+            P.HeavyFuelOil: [F.HeavyFuelOil],
+            P.Hydrogen: [F.Hydrogen],
+            P.GasolineHybrid: [F.Gasoline],
+            P.DieselHybrid: [F.Diesel],
+            P.GasolinePlugInHybrid: [F.Gasoline, F.Electricity],
+            P.GasolinePlugInHybrid35: [F.Gasoline, F.Electricity],
+            P.GasolinePlugInHybrid50: [F.Gasoline, F.Electricity],
+            P.GasolinePlugInHybridArchetype: [F.Gasoline, F.Electricity],
+            P.DieselPlugInHybrid: [F.Diesel, F.Electricity],
+            P.BatteryElectric: [F.Electricity],
+            P.BatteryElectric150: [F.Electricity],
+            P.BatteryElectric200: [F.Electricity],
+            P.BatteryElectric300: [F.Electricity],
+            P.BatteryElectric400: [F.Electricity],
+            P.BatteryElectricArchetype: [F.Electricity],
+            P.FuelCell: [F.Hydrogen],
+            P.FuelCell400: [F.Hydrogen],
+            P.FuelCellHybrid: [F.Hydrogen],
         }
         return fuels[self]
 
     def is_plug_in_hybrid(self) -> bool:
-        """Takes both its fuel and charger electricity, in a fixed split."""
+        """Plug-in hybrid electric vehicle."""
         return self in (
             Powertrain.GasolinePlugInHybrid,
             Powertrain.GasolinePlugInHybrid35,
@@ -583,19 +586,23 @@ class VehicleTechnology:
 
     def input_commodities(self) -> list[str]:
         """
-        Commodities the technology takes: its fuel (from a charger or an H2 station
-        for electricity and hydrogen); plug-in hybrids also take charger
-        electricity.
+        Commodities the technology takes, one per fuel of its powertrain (see
+        `input_commodity`).
         """
-        inputs = [self._commodity_of(self.powertrain.fuel())]
-        if self.powertrain.is_plug_in_hybrid():
-            inputs.append(self._commodity_of(CANOEFuel.Electricity))
-        return inputs
+        return [self.input_commodity(fuel) for fuel in self.powertrain.fuels()]
 
     def output_commodity(self) -> str:
         return self.transport_class.demand().commodity()
 
-    def _commodity_of(self, fuel: CANOEFuel) -> str:
+    def input_commodity(self, fuel: CANOEFuel) -> str:
+        """
+        Commodity through which the technology takes `fuel`: the output of a charger
+        or H2 station for electricity and hydrogen, the sector's fuel otherwise.
+
+        >>> bus = VehicleTechnology(TransportClass.TransitBuses, Powertrain.BatteryElectric, False)
+        >>> bus.input_commodity(CANOEFuel.Electricity)
+        'T_elc_mhdv_chrg'
+        """
         infrastructure = self.transport_class.infrastructure(fuel)
         if infrastructure is not None:
             return infrastructure.output_commodity()
