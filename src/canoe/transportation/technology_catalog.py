@@ -80,6 +80,31 @@ class TransportDemand(StrEnum):
         """
         return get_commodity_name(CANOESector.Transportation, self.value, True)
 
+    def description(self) -> str:
+        """
+        >>> TransportDemand.FreightMarine.description()
+        'tonne-km by marine vessels'
+        """
+        D = TransportDemand
+        descriptions = {
+            D.Cars: "passenger-km driven by cars",
+            D.PassengerLightTrucks: "passenger-km driven by passenger light trucks",
+            D.FreightLightTrucks: "tonne-km driven by freight light trucks",
+            D.Motorcycles: "passenger-km driven by motorcycles",
+            D.MediumTrucks: "tonne-km driven by medium-duty trucks",
+            D.HeavyTrucks: "tonne-km driven by heavy-duty trucks",
+            D.SchoolBuses: "passenger-km driven by school and employee buses",
+            D.TransitBuses: "passenger-km driven by urban transit buses",
+            D.IntercityBuses: "passenger-km driven by intercity buses",
+            D.PassengerAir: "passenger-km flown by jet aircraft",
+            D.FreightAir: "tonne-km flown by jet aircraft",
+            D.PassengerRail: "passenger-km by intercity and urban transit rail",
+            D.FreightRail: "tonne-km by freight rail",
+            D.FreightMarine: "tonne-km by marine vessels",
+            D.OffRoad: "energy used by off-road vehicles",
+        }
+        return descriptions[self]
+
     def units(self) -> str:
         """
         Units of the demand: billion passenger-km, billion tonne-km or PJ.
@@ -244,6 +269,18 @@ class Infrastructure(StrEnum):
         }
         return outputs[self]
 
+    def output_description(self) -> str:
+        """Description of the commodity supplied to the vehicles."""
+        descriptions = {
+            Infrastructure.LightDutyChargers: "electricity from light-duty chargers",
+            Infrastructure.MediumHeavyDutyChargers: "electricity from medium- and "
+            + "heavy-duty chargers",
+            Infrastructure.LightDutyH2Stations: "hydrogen from light-duty stations",
+            Infrastructure.MediumHeavyDutyH2Stations: "hydrogen from medium- and "
+            + "heavy-duty stations",
+        }
+        return descriptions[self]
+
     def has_existing_stock(self) -> bool:
         """Chargers have existing stock; H2 stations don't."""
         return self in (
@@ -341,6 +378,20 @@ class TransportClass(StrEnum):
             C.FreightMarine: D.FreightMarine,
         }
         return demands[self]
+
+    def capacity_units(self) -> str:
+        """
+        Units of the capacity: thousand vehicles for road vehicles, the yearly
+        service of the demand for air, rail and marine.
+
+        >>> TransportClass.Cars.capacity_units()
+        'thousand vehicles'
+        >>> TransportClass.FreightRail.capacity_units()
+        'billion tonne-km/y'
+        """
+        if self.is_road():
+            return "thousand vehicles"
+        return f"{self.demand().units()}/y"
 
     def is_road(self) -> bool:
         """Road vehicles; air, rail and marine are not."""
