@@ -6,7 +6,8 @@ turns them into `canoe_objects` entities. Nothing in here touches the database; 
 caller decides when to `.build()` the returned entities, or builds them all, in
 order, with `TransportationEntities.build`.
 
-The demands, the vehicle technologies of the catalog (`VehicleTechnology`) and the
+The demands, the vehicle technologies of the catalog (`VehicleTechnology`), the
+chargers and H2 stations that supply them (`InfrastructureTechnology`) and the
 off-road energy pass-through (`T_OFF`), gathered in `TransportationEntities` with
 the commodities they take and the fuel imports they need.
 """
@@ -20,6 +21,7 @@ from canoe_schema.v4_0 import CommodityTypeCode, OperatorCode
 from canoe.canoe_objects.array_types import (
     RegionalValuesArray,
     RegionPeriodArray,
+    RegionSeasonTodArray,
     RegionVintageArray,
     RegionVintagePeriodArray,
 )
@@ -32,6 +34,7 @@ from canoe.common.naming import DatasetIdentifier, get_fuel_commodity_in_sector
 
 from .technology_catalog import (
     Infrastructure,
+    InfrastructureTechnology,
     Powertrain,
     TransportClass,
     TransportDemand,
@@ -168,6 +171,15 @@ def rows_in_regions(frame: pd.DataFrame, regions: list[CANOEProvince]) -> pd.Dat
     return frame.loc[frame["region"].isin(regions)]
 
 
+def in_vintages_of(frame: pd.DataFrame, efficiency: pd.DataFrame) -> pd.DataFrame:
+    """
+    `frame` (by region, no vintage) repeated for each (region, vintage) of
+    `efficiency`: Temoa rejects parameters of vintages a technology doesn't have.
+    """
+    vintages = efficiency[["region", "vintage"]].drop_duplicates()
+    return vintages.merge(frame, on="region")
+
+
 def build_vehicle_technology(
     technology: VehicleTechnology,
     parameters: VehicleParameters,
@@ -296,9 +308,10 @@ def build_vehicle_technology(
         )
     if not capacity_factor.empty:
         entity = entity.with_limit_annual_capacity_factor(
-            # Without a vintage, the factor is broadcast to every vintage
             RegionVintageArray(regions, vintages).fill_from_df(
-                capacity_factor, dims=["region"], value_col="factor"
+                in_vintages_of(capacity_factor, efficiency),
+                dims=["region", "vintage"],
+                value_col="factor",
             ),
             operator=OperatorCode.E,
             notes=parameters.capacity_factor_notes,
@@ -374,6 +387,285 @@ def build_vehicle_technologies(
     return [entity for entity in entities if entity is not None]
 
 
+@dataclass(frozen=True)
+class InfrastructureParameters:
+    """
+    Parameters of chargers and H2 stations, one long frame per parameter, and the
+    notes of each parameter's rows. Every frame has the columns `region`
+    (`CANOEProvince`) and `infrastructure` (`Infrastructure`); those by technology
+    also `vintage`. Rows of existing vintages belong to the existing technologies
+    (`-EXS`), rows of model periods to the new ones (`-NEW`).
+
+    Parameters
+    ----------
+    efficiency : pd.DataFrame
+        By technology, column `efficiency`: PJ supplied to the vehicles per PJ taken.
+    existing_capacity : pd.DataFrame
+        By technology, column `capacity`, in the capacity units of the
+        infrastructure (see `Infrastructure.capacity_units`); existing vintages only.
+    lifetime : pd.DataFrame
+        By infrastructure, column `lifetime` (years), existing and new.
+    capacity_to_activity : pd.DataFrame
+        By infrastructure, column `capacity_to_activity`: PJ per unit of capacity
+        and year. Required for chargers (capacity in GW); without rows, H2 stations
+        get Temoa's default (1, capacity in PJ/y).
+    capacity_factor : pd.DataFrame
+        By infrastructure, columns `operator` (`OperatorCode`) and `factor` (0-1):
+        limits of the annual capacity factor, the same for every vintage.
+    charging_profile : pd.DataFrame or None
+        Columns `region`, `season`, `tod` and `factor` (0-1): the hourly capacity
+        factor of the infrastructure that is not annual (light-duty chargers), the
+        same for every vintage. None for no profile.
+    investment_cost : pd.DataFrame
+        By technology, column `cost`: M$ per unit of capacity; model periods only.
+    fixed_cost : pd.DataFrame
+        By technology, columns `period` and `cost`: M$ per unit of capacity and year;
+        periods while the vintage is alive. A technology without rows has none.
+    efficiency_notes, existing_capacity_notes, lifetime_notes,
+    capacity_to_activity_notes, capacity_factor_notes, charging_profile_notes,
+    investment_cost_notes, fixed_cost_notes : str
+        Notes of the rows of each parameter.
+    """
+
+    efficiency: pd.DataFrame
+    existing_capacity: pd.DataFrame
+    lifetime: pd.DataFrame
+    capacity_to_activity: pd.DataFrame
+    capacity_factor: pd.DataFrame
+    charging_profile: pd.DataFrame | None
+    investment_cost: pd.DataFrame
+    fixed_cost: pd.DataFrame
+    efficiency_notes: str
+    existing_capacity_notes: str
+    lifetime_notes: str
+    capacity_to_activity_notes: str
+    capacity_factor_notes: str
+    charging_profile_notes: str
+    investment_cost_notes: str
+    fixed_cost_notes: str
+
+
+def rows_of_infrastructure(
+    frame: pd.DataFrame, infrastructure: Infrastructure
+) -> pd.DataFrame:
+    """Rows of `frame` of `infrastructure`."""
+    return frame.loc[frame["infrastructure"].isin([infrastructure])]
+
+
+def rows_in_vintages(frame: pd.DataFrame, vintages: list[int]) -> pd.DataFrame:
+    """Rows of `frame` in `vintages`."""
+    return frame.loc[frame["vintage"].isin(vintages)]
+
+
+def build_infrastructure_technology(
+    technology: InfrastructureTechnology,
+    parameters: InfrastructureParameters,
+    provinces: list[CANOEProvince],
+    existing_periods: list[int],
+    model_periods: list[int],
+    data_id: DatasetIdentifier,
+) -> TechnologyEntity | None:
+    """
+    The charger or H2 station technology `technology`: from the sector's
+    electricity or hydrogen to the commodity the vehicles take (see
+    `Infrastructure`), with limited capacity, a lifetime and annual capacity factor
+    limits. Annual but for the light-duty chargers, which follow the charging
+    profile, if any.
+
+    An existing technology has the existing vintages and is written in the regions
+    where it has existing capacity; a new technology has the model periods as
+    vintages and an investment cost, and is written in the regions with an
+    efficiency. Rows of `parameters` in other regions are ignored; None if no region
+    is left.
+
+    params:
+    - parameters: see `InfrastructureParameters`; only the rows of `technology` are
+      read. Not modified.
+    - existing_periods: vintages of the existing technologies
+    - model_periods: vintages of the new technologies, and periods of the fixed
+      costs
+
+    Raises
+    ------
+    ValueError
+        If, in its regions, the technology has no lifetime, or a charger no capacity
+        to activity.
+    """
+    infrastructure = technology.infrastructure
+    vintages = existing_periods if technology.existing else model_periods
+
+    efficiency = rows_in_vintages(
+        rows_of_infrastructure(parameters.efficiency, infrastructure), vintages
+    )
+    if technology.existing:
+        capacity = rows_in_vintages(
+            rows_of_infrastructure(parameters.existing_capacity, infrastructure),
+            vintages,
+        )
+        capacity = capacity.loc[capacity["capacity"] > 0]
+        present = set(capacity["region"])
+    else:
+        capacity = None
+        present = set(efficiency["region"])
+    regions = [p for p in provinces if p in present]
+    if not regions:
+        return None
+
+    efficiency = rows_in_regions(efficiency, regions)
+    lifetime = rows_in_regions(
+        rows_of_infrastructure(parameters.lifetime, infrastructure), regions
+    )
+    capacity_to_activity = rows_in_regions(
+        rows_of_infrastructure(parameters.capacity_to_activity, infrastructure),
+        regions,
+    )
+    capacity_factor = rows_in_regions(
+        rows_of_infrastructure(parameters.capacity_factor, infrastructure), regions
+    )
+    fixed_cost = rows_in_regions(
+        rows_in_vintages(
+            rows_of_infrastructure(parameters.fixed_cost, infrastructure), vintages
+        ),
+        regions,
+    )
+    is_charger = infrastructure.input_fuel() is CANOEFuel.Electricity
+    missing = [
+        name
+        for name, frame, required in [
+            ("lifetime", lifetime, True),
+            ("capacity to activity", capacity_to_activity, is_charger),
+        ]
+        if required and frame.empty
+    ]
+    if missing:
+        raise ValueError(f"{technology.name()}: no {', '.join(missing)}")
+
+    capacity_units = infrastructure.capacity_units()
+    entity = (
+        TechnologyEntity(
+            name=technology.name(),
+            output_commodity=infrastructure.output_commodity(),
+            data_id=data_id,
+            description=" - ".join(
+                [
+                    infrastructure.output_description(),
+                    "existing" if technology.existing else "new",
+                ]
+            ),
+            sector=CANOESector.Transportation,
+        )
+        .set_annual(infrastructure.is_annual())
+        .with_efficiency(
+            infrastructure.input_commodity(),
+            RegionVintageArray(regions, vintages).fill_from_df(
+                efficiency, dims=["region", "vintage"], value_col="efficiency"
+            ),
+            notes=parameters.efficiency_notes,
+            units="PJ/PJ",
+        )
+        .with_lifetime(
+            RegionalValuesArray(regions).fill_from_df(
+                lifetime, dims=["region"], value_col="lifetime"
+            ),
+            notes=parameters.lifetime_notes,
+        )
+    )
+    if not capacity_to_activity.empty:
+        entity = entity.with_capacity_to_activity(
+            RegionalValuesArray(regions).fill_from_df(
+                capacity_to_activity, dims=["region"], value_col="capacity_to_activity"
+            ),
+            notes=parameters.capacity_to_activity_notes,
+            units=f"PJ/{capacity_units}.y",
+        )
+    for operator in OperatorCode:
+        factors = capacity_factor.loc[capacity_factor["operator"].isin([operator])]
+        if factors.empty:
+            continue
+        entity = entity.with_limit_annual_capacity_factor(
+            RegionVintageArray(regions, vintages).fill_from_df(
+                in_vintages_of(factors, efficiency),
+                dims=["region", "vintage"],
+                value_col="factor",
+            ),
+            operator=operator,
+            notes=parameters.capacity_factor_notes,
+        )
+    if not infrastructure.is_annual() and parameters.charging_profile is not None:
+        profile = rows_in_regions(parameters.charging_profile, regions)
+        entity = entity.with_capacity_factor(
+            RegionSeasonTodArray(
+                regions,
+                sorted(set(profile["season"])),
+                sorted(set(profile["tod"])),
+            ).fill_from_df(
+                profile, dims=["region", "season", "tod"], value_col="factor"
+            ),
+            notes=parameters.charging_profile_notes,
+        )
+    if capacity is not None:
+        entity = entity.with_existing_capacity(
+            RegionVintageArray(regions, vintages).fill_from_df(
+                capacity, dims=["region", "vintage"], value_col="capacity"
+            ),
+            notes=parameters.existing_capacity_notes,
+            units=capacity_units,
+        )
+    else:
+        entity = entity.with_investment_cost(
+            RegionVintageArray(regions, vintages).fill_from_df(
+                rows_in_regions(
+                    rows_in_vintages(
+                        rows_of_infrastructure(
+                            parameters.investment_cost, infrastructure
+                        ),
+                        vintages,
+                    ),
+                    regions,
+                ),
+                dims=["region", "vintage"],
+                value_col="cost",
+            ),
+            notes=parameters.investment_cost_notes,
+            units=f"M$/{capacity_units}",
+        )
+    if not fixed_cost.empty:
+        entity = entity.with_fixed_cost(
+            RegionVintagePeriodArray(regions, vintages, model_periods).fill_from_df(
+                fixed_cost, dims=["region", "vintage", "period"], value_col="cost"
+            ),
+            notes=parameters.fixed_cost_notes,
+            units=f"M$/{capacity_units}.y",
+        )
+    return entity
+
+
+def build_infrastructure_technologies(
+    technologies: list[InfrastructureTechnology],
+    parameters: InfrastructureParameters,
+    provinces: list[CANOEProvince],
+    existing_periods: list[int],
+    model_periods: list[int],
+    data_id: DatasetIdentifier,
+) -> list[TechnologyEntity]:
+    """
+    The technologies of `technologies` written in some region, in order (see
+    `build_infrastructure_technology`); those without data anywhere are left out.
+    """
+    entities = [
+        build_infrastructure_technology(
+            technology,
+            parameters,
+            provinces,
+            existing_periods,
+            model_periods,
+            data_id,
+        )
+        for technology in technologies
+    ]
+    return [entity for entity in entities if entity is not None]
+
+
 def build_offroad_energy(
     regions: list[CANOEProvince],
     model_periods: list[int],
@@ -412,19 +704,20 @@ def build_offroad_energy(
 class TransportationEntities:
     """
     Everything the transportation sector writes. `build` writes, in order: the
-    demands, the commodities the technologies take (the sector's fuels and the
-    outputs of chargers and H2 stations), then the technologies.
+    demands, the commodities the technologies take or supply (the sector's fuels and
+    the outputs of chargers and H2 stations), then the technologies.
     """
 
     demands: list[DemandEntity]
     vehicles: list[TechnologyEntity]
+    infrastructure: list[TechnologyEntity]
     offroad_energy: TechnologyEntity | None
     data_id: DatasetIdentifier
 
     def technology_entities(self) -> list[TechnologyEntity]:
         """Every technology written, in build order"""
         offroad = [self.offroad_energy] if self.offroad_energy is not None else []
-        return [*self.vehicles, *offroad]
+        return [*self.vehicles, *self.infrastructure, *offroad]
 
     def fuel_imports(self) -> list[CANOEFuelImport]:
         """
@@ -453,9 +746,9 @@ class TransportationEntities:
                 else CommodityTypeCode.A,
                 data_id=self.data_id,
             ).build(db_conn)
-        inputs = {i for t in self.technology_entities() for i in t.inputs}
+        used = {c for t in self.technology_entities() for c in [*t.inputs, *t.outputs]}
         for infrastructure in Infrastructure:
-            if infrastructure.output_commodity() in inputs:
+            if infrastructure.output_commodity() in used:
                 PhysicalCommodityEntity(
                     name=infrastructure.output_commodity(),
                     description=infrastructure.output_description(),

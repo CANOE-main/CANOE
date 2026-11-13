@@ -2,12 +2,31 @@
 
 from typing import TYPE_CHECKING
 
+from canoe_schema.v4_0 import DataSet
 from loguru import logger
 
 from canoe.common import CANOEModuleOutput, CANOESector, atomic_transaction
 from canoe.common.naming import DatasetIdentifier
+from canoe.common.time_slices import TimeSlice
 
-from .technology_catalog import vehicle_technologies
+from .dummy_parameters import (
+    dummy_demands,
+    dummy_infrastructure_parameters,
+    dummy_notes,
+    dummy_vehicle_parameters,
+)
+from .entities import (
+    TransportationEntities,
+    build_demand,
+    build_infrastructure_technologies,
+    build_offroad_energy,
+    build_vehicle_technologies,
+)
+from .technology_catalog import (
+    TransportDemand,
+    infrastructure_technologies,
+    vehicle_technologies,
+)
 from .validation import validate_db_against_config
 
 if TYPE_CHECKING:
@@ -22,9 +41,17 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
     PJ; capacity in thousand vehicles (road), billion passenger-km or tonne-km per
     year (air, rail, marine), GW (chargers) and PJ/y (H2 stations); costs in M$ of the
     model currency year.
+
+    TEMPORARY (D7): every parameter is a dummy placeholder (see `dummy_parameters`),
+    to inspect the structure of the goal models until the real parameters (step 4)
+    replace them.
     """
     logger.info(
         f"Running TRANSPORTATION (high-resolution) sector on {cfg.database_file}...\n"
+    )
+    logger.warning(
+        "Transportation writes DUMMY parameters (migration step 3, D7): the "
+        + "structure is the goal model's, the values are placeholders"
     )
 
     sector_data_id: DatasetIdentifier = DatasetIdentifier(
@@ -33,9 +60,10 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         version=cfg.data_version,
     )
     logger.debug(f"Transportation data set: {sector_data_id.get_dataset_code()}")
-    technologies = vehicle_technologies(cfg.range_representation)
+    vehicles = vehicle_technologies(cfg.range_representation)
+    infrastructure = infrastructure_technologies()
     logger.debug(
-        f"Transportation: {len(technologies)} vehicle technologies; ranges as "
+        f"Transportation: {len(vehicles)} vehicle technologies; ranges as "
         + f"{cfg.range_representation.value}; "
         + ("survival curves" if cfg.lifetimes.survival_curves else "fixed lifetimes")
         + f"; embodied emissions {'on' if cfg.embodied_emissions else 'off'}"
@@ -56,11 +84,83 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         # ------------------
         # TODO (step 4): demands, lifetimes, existing stock, utilisation,
         # efficiencies and PHEV splits, costs, chargers, range shares, embodied
-        # emissions
+        # emissions. Until then, dummy parameters (D7).
+        demands = dummy_demands(cfg.provinces, cfg.future_periods)
+        vehicle_parameters = dummy_vehicle_parameters(
+            vehicles,
+            demands,
+            cfg.provinces,
+            cfg.existing_periods,
+            cfg.future_periods,
+        )
+        infrastructure_parameters = dummy_infrastructure_parameters(
+            infrastructure,
+            cfg.provinces,
+            cfg.existing_periods,
+            cfg.future_periods,
+            TimeSlice.all_year() if cfg.chargers.charging_profile is not None else None,
+        )
 
         # Build TEMOA Objects
         # -------------------
-        # TODO (step 3): demands, off-road, existing and new road vehicles,
-        # chargers and H2 stations, range groups, embodied emissions
+        # Write data_id labels (first because they impact everything)
+        datasets = [
+            DataSet(data_id=sector_data_id.get_dataset_code(province=province))
+            for province in cfg.provinces + [None]
+        ]
+        sql, params = DataSet.bulk_insert_or_ignore_sql(
+            datasets, include_nulls=True, include_defaults=True
+        )
+        db_conn.executemany(sql, params)
 
-    return CANOEModuleOutput(fuel_imports=[])
+        demand_entities = [
+            build_demand(
+                demand,
+                demands,
+                cfg.provinces,
+                cfg.future_periods,
+                dummy_notes(),
+                sector_data_id,
+            )
+            for demand in TransportDemand
+        ]
+        offroad = demands.loc[
+            demands["demand"].isin([TransportDemand.OffRoad]) & (demands["value"] > 0)
+        ]
+        # TODO (step 3e, f): range-share groups, embodied emissions, survival curves
+        entities = TransportationEntities(
+            demands=[d for d in demand_entities if d is not None],
+            vehicles=build_vehicle_technologies(
+                vehicles,
+                vehicle_parameters,
+                cfg.provinces,
+                cfg.existing_periods,
+                cfg.future_periods,
+                sector_data_id,
+            ),
+            infrastructure=build_infrastructure_technologies(
+                infrastructure,
+                infrastructure_parameters,
+                cfg.provinces,
+                cfg.existing_periods,
+                cfg.future_periods,
+                sector_data_id,
+            ),
+            offroad_energy=build_offroad_energy(
+                [p for p in cfg.provinces if p in set(offroad["region"])],
+                cfg.future_periods,
+                sector_data_id,
+            )
+            if not offroad.empty
+            else None,
+            data_id=sector_data_id,
+        )
+        logger.info(
+            f"Building {len(entities.demands)} transportation demands, "
+            + f"{len(entities.vehicles)} vehicle and "
+            + f"{len(entities.infrastructure)} infrastructure technologies"
+        )
+        entities.build(db_conn)
+
+    # The fuels the technologies take, where they take them
+    return CANOEModuleOutput(fuel_imports=entities.fuel_imports())

@@ -291,15 +291,20 @@ class Infrastructure(StrEnum):
             Infrastructure.MediumHeavyDutyChargers,
         )
 
-    def technology_names(self) -> list[str]:
+    def is_annual(self) -> bool:
+        """Light-duty chargers are not: they follow an hourly charging profile."""
+        return self is not Infrastructure.LightDutyChargers
+
+    def capacity_units(self) -> str:
         """
-        >>> Infrastructure.LightDutyChargers.technology_names()
-        ['T_LDV_CHRG-EXS', 'T_LDV_CHRG-NEW']
-        >>> Infrastructure.LightDutyH2Stations.technology_names()
-        ['T_H2_LDV_REFUEL-NEW']
+        GW for chargers, PJ/y of dispensed hydrogen for H2 stations.
+
+        >>> Infrastructure.MediumHeavyDutyH2Stations.capacity_units()
+        'PJ/y'
         """
-        existing = [f"T_{self.value}-EXS"] if self.has_existing_stock() else []
-        return [*existing, f"T_{self.value}-NEW"]
+        if self.input_fuel() is CANOEFuel.Electricity:
+            return "GW"
+        return "PJ/y"
 
 
 class TransportClass(StrEnum):
@@ -607,6 +612,41 @@ class VehicleTechnology:
         if infrastructure is not None:
             return infrastructure.output_commodity()
         return get_fuel_commodity_in_sector(CANOESector.Transportation, fuel)
+
+
+@dataclass(frozen=True)
+class InfrastructureTechnology:
+    """
+    A charger or H2 station technology: existing or new.
+
+    Examples
+    --------
+    >>> InfrastructureTechnology(Infrastructure.LightDutyChargers, True).name()
+    'T_LDV_CHRG-EXS'
+    """
+
+    infrastructure: Infrastructure
+    existing: bool
+
+    def name(self) -> str:
+        suffix = "EXS" if self.existing else "NEW"
+        return f"T_{self.infrastructure.value}-{suffix}"
+
+
+def infrastructure_technologies() -> list[InfrastructureTechnology]:
+    """
+    Every charger and H2 station technology: existing ones for the infrastructure
+    with existing stock, new ones for all.
+
+    >>> [t.name() for t in infrastructure_technologies()]
+    ['T_LDV_CHRG-EXS', 'T_LDV_CHRG-NEW', 'T_MHDV_CHRG-EXS', 'T_MHDV_CHRG-NEW', 'T_H2_LDV_REFUEL-NEW', 'T_H2_MHDV_REFUEL-NEW']
+    """
+    return [
+        InfrastructureTechnology(infrastructure, existing)
+        for infrastructure in Infrastructure
+        for existing in (True, False)
+        if not existing or infrastructure.has_existing_stock()
+    ]
 
 
 def vehicle_technologies(ranges: RangeRepresentation) -> list[VehicleTechnology]:

@@ -4,23 +4,29 @@ from dataclasses import replace
 import pandas as pd
 import pytest
 from canoe_schema.sql import get_sql_schema
+from canoe_schema.v4_0 import OperatorCode
 
+from canoe.canoe_objects.technology import TechnologyEntity
 from canoe.common import CANOEFuel, CANOEProvince, CANOESector
 from canoe.common.naming import DatasetIdentifier
 from canoe.transportation.entities import (
+    InfrastructureParameters,
     TransportationEntities,
     VehicleParameters,
     build_demand,
+    build_infrastructure_technologies,
     build_offroad_energy,
     build_vehicle_technologies,
     build_vehicle_technology,
 )
 from canoe.transportation.technology_catalog import (
+    Infrastructure,
     Powertrain,
     RangeRepresentation,
     TransportClass,
     TransportDemand,
     VehicleTechnology,
+    infrastructure_technologies,
     vehicle_technologies,
 )
 
@@ -54,6 +60,14 @@ def db() -> sqlite3.Connection:
             (3, 2030, "f"),
             (4, 2035, "f"),
         ],
+    )
+    db.execute(
+        "INSERT INTO time_season (sequence, season, segment_fraction) "
+        + "VALUES (0, 'D001', 1.0)"
+    )
+    db.executemany(
+        "INSERT INTO time_of_day (sequence, tod, hours) VALUES (?, ?, 12)",
+        [(0, "H01"), (1, "H02")],
     )
     return db
 
@@ -192,6 +206,7 @@ def _offroad_entities() -> TransportationEntities:
             MODEL_PERIODS,
             DATA_ID,
         ),
+        infrastructure=[],
         offroad_energy=build_offroad_energy(REGIONS, MODEL_PERIODS, DATA_ID),
         data_id=DATA_ID,
     )
@@ -224,6 +239,7 @@ def _road_entities(technologies: list[VehicleTechnology]) -> TransportationEntit
             MODEL_PERIODS,
             DATA_ID,
         ),
+        infrastructure=[],
         offroad_energy=None,
         data_id=DATA_ID,
     )
@@ -258,8 +274,103 @@ def _all_entities(ranges: RangeRepresentation) -> TransportationEntities:
             MODEL_PERIODS,
             DATA_ID,
         ),
+        infrastructure=_infrastructure(_dummy_infrastructure_parameters()),
         offroad_energy=build_offroad_energy(REGIONS, MODEL_PERIODS, DATA_ID),
         data_id=DATA_ID,
+    )
+
+
+def _dummy_infrastructure_parameters() -> InfrastructureParameters:
+    """
+    Simple dummy parameters (D7): chargers with an efficiency of 1, 2 GW of existing
+    capacity in the last existing vintage, a capacity to activity of 31.536 PJ/GW
+    and an annual capacity factor of 0.2 (light-duty: at least 0.196, with an
+    hourly profile of 0.1 and 0.3); H2 stations with an efficiency of 0.995; a
+    lifetime of 15 years; an investment cost of 50 and a fixed cost of 2 in every
+    period while alive.
+    """
+    last_existing = EXISTING_PERIODS[-1]
+    chargers = [
+        Infrastructure.LightDutyChargers,
+        Infrastructure.MediumHeavyDutyChargers,
+    ]
+    keys = [
+        (region, t.infrastructure, vintage)
+        for t in infrastructure_technologies()
+        for region in REGIONS
+        for vintage in ([last_existing] if t.existing else MODEL_PERIODS)
+    ]
+    columns = ["region", "infrastructure", "vintage"]
+    return InfrastructureParameters(
+        efficiency=pd.DataFrame(
+            [(*k, 1.0 if k[1] in chargers else 0.995) for k in keys],
+            columns=[*columns, "efficiency"],
+        ),
+        existing_capacity=pd.DataFrame(
+            [(*k, 2.0) for k in keys if k[2] == last_existing],
+            columns=[*columns, "capacity"],
+        ),
+        lifetime=pd.DataFrame(
+            [(region, i, 15.0) for region in REGIONS for i in Infrastructure],
+            columns=["region", "infrastructure", "lifetime"],
+        ),
+        capacity_to_activity=pd.DataFrame(
+            [(region, i, 31.536) for region in REGIONS for i in chargers],
+            columns=["region", "infrastructure", "capacity_to_activity"],
+        ),
+        capacity_factor=pd.DataFrame(
+            [
+                (region, Infrastructure.LightDutyChargers, OperatorCode.GE, 0.196)
+                for region in REGIONS
+            ]
+            + [
+                (region, Infrastructure.MediumHeavyDutyChargers, OperatorCode.E, 0.2)
+                for region in REGIONS
+            ],
+            columns=["region", "infrastructure", "operator", "factor"],
+        ),
+        charging_profile=pd.DataFrame(
+            [
+                (region, "D001", tod, factor)
+                for region in REGIONS
+                for tod, factor in [("H01", 0.1), ("H02", 0.3)]
+            ],
+            columns=["region", "season", "tod", "factor"],
+        ),
+        investment_cost=pd.DataFrame(
+            [(*k, 50.0) for k in keys if k[2] in MODEL_PERIODS],
+            columns=[*columns, "cost"],
+        ),
+        fixed_cost=pd.DataFrame(
+            [
+                (*k, period, 2.0)
+                for k in keys
+                for period in MODEL_PERIODS
+                if k[2] <= period
+            ],
+            columns=[*columns, "period", "cost"],
+        ),
+        efficiency_notes="dummy efficiency",
+        existing_capacity_notes="dummy stock",
+        lifetime_notes="dummy lifetime",
+        capacity_to_activity_notes="dummy capacity to activity",
+        capacity_factor_notes="dummy capacity factor",
+        charging_profile_notes="dummy charging profile",
+        investment_cost_notes="dummy investment cost",
+        fixed_cost_notes="dummy fixed cost",
+    )
+
+
+def _infrastructure(
+    parameters: InfrastructureParameters,
+) -> list[TechnologyEntity]:
+    return build_infrastructure_technologies(
+        infrastructure_technologies(),
+        parameters,
+        REGIONS,
+        EXISTING_PERIODS,
+        MODEL_PERIODS,
+        DATA_ID,
     )
 
 
@@ -431,6 +542,23 @@ class TestExistingRoad:
             ("QC", 2020, "T_D_TKM_HDV_T", "e", 0.5),
         ]
 
+    def test_capacity_factor_only_in_the_vintages_built(self):
+        technology = VehicleTechnology(TransportClass.Cars, Powertrain.Gasoline, True)
+        parameters = _dummy_parameters([technology])
+        only_2020 = parameters.efficiency["vintage"] == 2020
+        parameters = replace(parameters, efficiency=parameters.efficiency[only_2020])
+        entity = build_vehicle_technology(
+            technology,
+            parameters,
+            REGIONS,
+            EXISTING_PERIODS,
+            MODEL_PERIODS,
+            DATA_ID,
+        )
+        assert entity is not None
+        limit = entity.capacity_factor_limits[("T_D_PKM_LDV_C", OperatorCode.E)]
+        assert {r["vintage"] for r in limit.parameter.values.to_records()} == {2020}
+
     def test_plug_in_hybrids_take_fuel_and_charger_electricity(
         self, db: sqlite3.Connection
     ):
@@ -546,13 +674,17 @@ class TestWholeCatalog:
         _all_entities(ranges).build(db)
 
         names = {row[0] for row in db.execute("SELECT tech FROM technology")}
-        assert names == {t.name() for t in vehicle_technologies(ranges)} | {"T_OFF"}
+        assert names == {
+            *(t.name() for t in vehicle_technologies(ranges)),
+            *(t.name() for t in infrastructure_technologies()),
+            "T_OFF",
+        }
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
-    def test_fuel_imports_without_infrastructure(self):
-        imports = _all_entities(RangeRepresentation.NewCapacityShares).fuel_imports()
-        # Electricity and hydrogen come with the chargers and H2 stations, step (d)
-        assert {f.fuel for f in imports} == {
+    def test_fuel_imports(self, db: sqlite3.Connection):
+        entities = _all_entities(RangeRepresentation.NewCapacityShares)
+        # Electricity and hydrogen through the chargers and H2 stations
+        assert {f.fuel for f in entities.fuel_imports()} == {
             CANOEFuel.Gasoline,
             CANOEFuel.Diesel,
             CANOEFuel.CompressedNaturalGas,
@@ -561,4 +693,98 @@ class TestWholeCatalog:
             CANOEFuel.SyntheticJetFuel,
             CANOEFuel.MarineDieselOil,
             CANOEFuel.HeavyFuelOil,
+            CANOEFuel.Electricity,
+            CANOEFuel.Hydrogen,
         }
+        entities.build(db)
+        assert db.execute(
+            "SELECT name, flag FROM commodity WHERE name IN ('T_elc', 'T_h2') "
+            + "ORDER BY name"
+        ).fetchall() == [("T_elc", "p"), ("T_h2", "a")]
+
+
+class TestInfrastructure:
+    def test_every_technology_of_the_catalog(self, db: sqlite3.Connection):
+        _all_entities(RangeRepresentation.NewCapacityShares).build(db)
+
+        assert db.execute(
+            "SELECT tech, annual FROM technology "
+            + "WHERE tech LIKE '%CHRG%' OR tech LIKE '%REFUEL%' ORDER BY tech"
+        ).fetchall() == [
+            ("T_H2_LDV_REFUEL-NEW", 1),
+            ("T_H2_MHDV_REFUEL-NEW", 1),
+            ("T_LDV_CHRG-EXS", 0),
+            ("T_LDV_CHRG-NEW", 0),
+            ("T_MHDV_CHRG-EXS", 1),
+            ("T_MHDV_CHRG-NEW", 1),
+        ]
+
+    def test_chargers_in_gigawatts(self, db: sqlite3.Connection):
+        _all_entities(RangeRepresentation.NewCapacityShares).build(db)
+
+        assert db.execute(
+            "SELECT region, vintage, capacity, units FROM existing_capacity "
+            + "WHERE tech = 'T_MHDV_CHRG-EXS' ORDER BY region"
+        ).fetchall() == [("ON", 2020, 2.0, "GW"), ("QC", 2020, 2.0, "GW")]
+        assert db.execute(
+            "SELECT DISTINCT c2a, units FROM capacity_to_activity "
+            + "WHERE tech = 'T_LDV_CHRG-NEW'"
+        ).fetchall() == [(31.536, "PJ/GW.y")]
+        assert db.execute(
+            "SELECT DISTINCT tech_or_group, operator, factor "
+            + "FROM limit_annual_capacity_factor "
+            + "WHERE tech_or_group LIKE '%CHRG%' ORDER BY tech_or_group"
+        ).fetchall() == [
+            ("T_LDV_CHRG-EXS", "ge", 0.196),
+            ("T_LDV_CHRG-NEW", "ge", 0.196),
+            ("T_MHDV_CHRG-EXS", "e", 0.2),
+            ("T_MHDV_CHRG-NEW", "e", 0.2),
+        ]
+
+    def test_light_duty_chargers_follow_the_profile(self, db: sqlite3.Connection):
+        _all_entities(RangeRepresentation.NewCapacityShares).build(db)
+
+        assert db.execute(
+            "SELECT tech, region, season, tod, factor FROM capacity_factor_tech "
+            + "WHERE region = 'ON' ORDER BY tech, tod"
+        ).fetchall() == [
+            ("T_LDV_CHRG-EXS", "ON", "D001", "H01", 0.1),
+            ("T_LDV_CHRG-EXS", "ON", "D001", "H02", 0.3),
+            ("T_LDV_CHRG-NEW", "ON", "D001", "H01", 0.1),
+            ("T_LDV_CHRG-NEW", "ON", "D001", "H02", 0.3),
+        ]
+
+    def test_no_profile(self):
+        parameters = replace(_dummy_infrastructure_parameters(), charging_profile=None)
+        chargers = _infrastructure(parameters)
+        assert all(c.capacity_factors is None for c in chargers)
+        assert not any(c.annual for c in chargers if "LDV_CHRG" in c.name)
+
+    def test_h2_stations_take_the_hydrogen_import(self, db: sqlite3.Connection):
+        _all_entities(RangeRepresentation.NewCapacityShares).build(db)
+
+        assert db.execute(
+            "SELECT DISTINCT tech, input_comm, output_comm, efficiency FROM efficiency "
+            + "WHERE tech LIKE '%REFUEL%' ORDER BY tech"
+        ).fetchall() == [
+            ("T_H2_LDV_REFUEL-NEW", "T_h2", "T_h2_ldv", 0.995),
+            ("T_H2_MHDV_REFUEL-NEW", "T_h2", "T_h2_mhdv", 0.995),
+        ]
+        assert db.execute(
+            "SELECT COUNT(*) FROM capacity_to_activity WHERE tech LIKE '%REFUEL%'"
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT DISTINCT tech, units FROM cost_fixed "
+            + "WHERE tech LIKE '%REFUEL%' ORDER BY tech"
+        ).fetchall() == [
+            ("T_H2_LDV_REFUEL-NEW", "M$/PJ/y.y"),
+            ("T_H2_MHDV_REFUEL-NEW", "M$/PJ/y.y"),
+        ]
+
+    def test_chargers_need_capacity_to_activity(self):
+        parameters = _dummy_infrastructure_parameters()
+        parameters = replace(
+            parameters, capacity_to_activity=parameters.capacity_to_activity.iloc[:0]
+        )
+        with pytest.raises(ValueError, match="T_LDV_CHRG-EXS: no capacity to act"):
+            _infrastructure(parameters)

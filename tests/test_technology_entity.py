@@ -69,6 +69,20 @@ class TestTechnologyEntityValidation:
         with pytest.raises(ValueError, match="existing capacity without efficiency"):
             technology.validate()
 
+    def test_capacity_factor_limit_without_efficiency(self):
+        technology = (
+            _technology()
+            .with_efficiency("IN", _efficiency([2020]))
+            .with_limit_annual_capacity_factor(
+                RegionVintageArray(REGIONS, [2015, 2020], fill=0.5), OperatorCode.E
+            )
+        )
+        with pytest.raises(
+            ValueError,
+            match="e capacity factor limit of OUT without efficiency at Ontario, 2015",
+        ):
+            technology.validate()
+
     def test_investment_cost_without_efficiency(self):
         technology = (
             _technology()

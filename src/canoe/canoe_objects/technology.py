@@ -142,7 +142,8 @@ class TechnologyEntity:
       efficiency
     - fixed or variable costs for periods before the vintage or after the end of its
       lifetime, and variable costs for a (region, vintage) without any efficiency
-    - capacity factor limits for commodities that are not outputs
+    - capacity factor limits for commodities that are not outputs, or for a (region,
+      vintage) without any efficiency (Temoa rejects vintages a technology lacks)
     - emission factors for commodities that are not inputs, or for a (region, vintage)
       without efficiency for that input
     - embodied emissions for a (region, vintage) without any efficiency
@@ -1532,13 +1533,18 @@ class TechnologyEntity:
                     + f"at {region}, {period}"
                 )
 
-        # Existing capacity, investment costs, and embodied emissions
+        # Existing capacity, investment costs, embodied emissions and
+        # annual capacity factor limits
         vintage_parameters = {
             "existing capacity": self.existing_capacity,
             "investment cost": self.investment_cost,
             **{
                 f"{emission} embodied emission": emissions
                 for emission, emissions in self.embodied_emissions.items()
+            },
+            **{
+                f"{operator.value} capacity factor limit of {output}": limit.parameter
+                for (output, operator), limit in self.capacity_factor_limits.items()
             },
         }
         for parameter_name, parameter in vintage_parameters.items():
