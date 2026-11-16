@@ -96,6 +96,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             cfg.existing_periods,
             cfg.future_periods,
             embodied_emissions=cfg.embodied_emissions is not None,
+            survival_curves=cfg.lifetimes.survival_curves,
         )
         range_shares = dummy_range_shares(vehicles, cfg.provinces, cfg.future_periods)
         infrastructure_parameters = dummy_infrastructure_parameters(
@@ -104,6 +105,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             cfg.existing_periods,
             cfg.future_periods,
             TimeSlice.all_year() if cfg.chargers.charging_profile is not None else None,
+            cfg.chargers.light_duty_utilisation,
+            cfg.chargers.light_duty_utilisation_floor,
+            cfg.chargers.medium_heavy_duty_utilisation,
         )
 
         # Build TEMOA Objects
@@ -140,7 +144,6 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             cfg.future_periods,
             sector_data_id,
         )
-        # TODO (step 3f): survival curves, representative archetypes
         infrastructure_entities = build_infrastructure_technologies(
             infrastructure,
             infrastructure_parameters,

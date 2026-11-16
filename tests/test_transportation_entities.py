@@ -193,6 +193,7 @@ def _dummy_parameters(technologies: list[VehicleTechnology]) -> VehicleParameter
             ],
             columns=[*columns, "emission", "value"],
         ),
+        survival_curve=pd.DataFrame(columns=[*columns, "age", "fraction"]),
         efficiency_notes="dummy efficiency",
         existing_capacity_notes="dummy stock",
         lifetime_notes="dummy lifetime",
@@ -202,6 +203,7 @@ def _dummy_parameters(technologies: list[VehicleTechnology]) -> VehicleParameter
         investment_cost_notes="dummy investment cost",
         variable_cost_notes="dummy variable cost",
         embodied_emission_notes="dummy embodied emissions",
+        survival_curve_notes="dummy survival curve",
     )
 
 
@@ -946,3 +948,116 @@ class TestEmbodiedEmissions:
 
     def test_nothing_declared_without_embodied_emissions(self):
         assert _offroad_entities().emissions() == []
+
+
+def _survival_curve(technologies: list[VehicleTechnology]) -> pd.DataFrame:
+    """Every vintage of `technologies`: 100% at 0 years, 50% at 10, none at 20"""
+    return pd.DataFrame(
+        [
+            (region, t.transport_class, t.powertrain, vintage, age, fraction)
+            for t in technologies
+            for region in REGIONS
+            for vintage in (EXISTING_PERIODS if t.existing else MODEL_PERIODS)
+            for age, fraction in [(0, 1.0), (10, 0.5), (20, 0.0)]
+        ],
+        columns=[
+            "region",
+            "transport_class",
+            "powertrain",
+            "vintage",
+            "age",
+            "fraction",
+        ],
+    )
+
+
+class TestSurvivalCurves:
+    CARS = (
+        VehicleTechnology(TransportClass.Cars, Powertrain.Gasoline, True),
+        VehicleTechnology(TransportClass.Cars, Powertrain.Gasoline, False),
+    )
+    MOTORCYCLES = (
+        VehicleTechnology(TransportClass.Motorcycles, Powertrain.Gasoline, False),
+    )
+
+    def _build(self, db: sqlite3.Connection):
+        technologies = [*self.CARS, *self.MOTORCYCLES]
+        parameters = replace(
+            _dummy_parameters(technologies),
+            survival_curve=_survival_curve(list(self.CARS)),
+        )
+        demands = [
+            build_demand(
+                t.transport_class.demand(),
+                _demands(),
+                REGIONS,
+                MODEL_PERIODS,
+                "dummy demand",
+                DATA_ID,
+            )
+            for t in [self.CARS[0], *self.MOTORCYCLES]
+        ]
+        TransportationEntities(
+            demands=[d for d in demands if d is not None],
+            vehicles=build_vehicle_technologies(
+                technologies,
+                parameters,
+                REGIONS,
+                EXISTING_PERIODS,
+                MODEL_PERIODS,
+                DATA_ID,
+            ),
+            infrastructure=[],
+            offroad_energy=None,
+            range_groups=[],
+            data_id=DATA_ID,
+        ).build(db)
+
+    def test_existing_and_new_vintages_retire_along_the_curve(
+        self, db: sqlite3.Connection
+    ):
+        self._build(db)
+
+        assert db.execute(
+            "SELECT tech, period, fraction FROM lifetime_survival_curve "
+            + "WHERE region = 'ON' AND vintage IN (2015, 2025) ORDER BY tech, period"
+        ).fetchall() == [
+            ("T_LDV_C_GSL-EXS", 2015, 1.0),
+            ("T_LDV_C_GSL-EXS", 2025, 0.5),
+            ("T_LDV_C_GSL-EXS", 2035, 0.0),
+            ("T_LDV_C_GSL-NEW", 2025, 1.0),
+            ("T_LDV_C_GSL-NEW", 2035, 0.5),
+            ("T_LDV_C_GSL-NEW", 2045, 0.0),
+        ]
+        assert db.execute(
+            "SELECT DISTINCT tech, lifetime FROM lifetime_process ORDER BY tech"
+        ).fetchall() == [("T_LDV_C_GSL-EXS", 20.0), ("T_LDV_C_GSL-NEW", 20.0)]
+
+    def test_technologies_without_a_curve_keep_their_lifetime(
+        self, db: sqlite3.Connection
+    ):
+        self._build(db)
+
+        assert db.execute(
+            "SELECT COUNT(*) FROM lifetime_survival_curve "
+            + "WHERE tech = 'T_LDV_M_GSL-NEW'"
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT DISTINCT lifetime FROM lifetime_tech WHERE tech = 'T_LDV_M_GSL-NEW'"
+        ).fetchall() == [(LIFETIME,)]
+
+
+class TestRepresentativeArchetypes:
+    def test_one_archetype_per_family_instead_of_the_ranges(
+        self, db: sqlite3.Connection
+    ):
+        _all_entities(RangeRepresentation.RepresentativeArchetype).build(db)
+
+        assert db.execute(
+            "SELECT tech FROM technology WHERE tech LIKE 'T_LDV_C_%-NEW' "
+            + "AND (tech LIKE '%BEV%' OR tech LIKE '%PHEV%') ORDER BY tech"
+        ).fetchall() == [("T_LDV_C_BEV_REP-NEW",), ("T_LDV_C_GSL_PHEV_REP-NEW",)]
+        assert db.execute(
+            "SELECT DISTINCT input_comm, proportion FROM limit_tech_input_split_annual "
+            + "WHERE tech = 'T_LDV_C_GSL_PHEV_REP-NEW' ORDER BY input_comm"
+        ).fetchall() == [("T_elc_ldv_chrg", 0.4), ("T_gsl", 0.6)]

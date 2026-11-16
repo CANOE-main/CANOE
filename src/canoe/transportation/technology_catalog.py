@@ -434,6 +434,17 @@ class TransportClass(StrEnum):
             TransportClass.Motorcycles,
         )
 
+    def has_survival_curve(self) -> bool:
+        """Classes with a source survival curve (cars, light trucks and trucks), which
+        get it with `survival_curves`; the others keep a fixed lifetime."""
+        return self in (
+            TransportClass.Cars,
+            TransportClass.PassengerLightTrucks,
+            TransportClass.FreightLightTrucks,
+            TransportClass.MediumTrucks,
+            TransportClass.HeavyTrucks,
+        )
+
     @staticmethod
     def offroad_modes() -> tuple["TransportClass", ...]:
         """Aircraft, trains and ships: capacity in service per year, not vehicles."""

@@ -75,6 +75,10 @@ medium_heavy_duty_evs_per_port = 1.5
 # Hourly profile of the light-duty chargers: "nhts" (US travel survey) or "tts"
 # (Ontario GGH travel survey); leave out for none
 charging_profile = "nhts"
+# Annual utilisation: energy delivered in a year / energy at full power all year
+light_duty_utilisation = 0.2          # exact without a profile; with one, the profile's mean
+light_duty_utilisation_floor = 0.98   # with a profile: at least this share of it over the year
+medium_heavy_duty_utilisation = 0.2   # exact
 
 # ----------------------------------------------------------
 #                   EMBODIED EMISSIONS
@@ -82,6 +86,16 @@ charging_profile = "nhts"
 # Vehicle-cycle emissions of the new road vehicles (GREET); remove the table for none
 [embodied_emissions]
 materials = "conventional"  # light-duty vehicles: "conventional" or "lightweight"
+
+# ----------------------------------------------------------
+#                 RETAIL PRICE EQUIVALENT
+# ----------------------------------------------------------
+# New road vehicles cost their manufacturing cost: the retail price divided by the
+# RPE (retail price / manufacturing cost: overhead, R&D, warranty, dealer margin,
+# profit). NREL ATB prices only. Remove the table for retail prices.
+[retail_price_equivalent]
+light_duty = 1.5         # cars, light trucks
+medium_heavy_duty = 1.2  # medium and heavy trucks, buses
 
 # ----------------------------------------------------------
 #                        PROXIES

@@ -117,6 +117,21 @@ class ChargersConfig(BaseModel):
     """Hourly profile of the light-duty chargers; None writes none (they are then
     limited only by their annual utilisation)."""
 
+    light_duty_utilisation: float = Field(default=0.2, gt=0, le=1)
+    """Annual utilisation of the light-duty chargers: the energy they deliver in a
+    year as a share of what they would deliver at full power all year. Exact without
+    a charging profile; with one, the mean of the profile, and the annual floor is
+    `light_duty_utilisation_floor` of it."""
+
+    light_duty_utilisation_floor: float = Field(default=0.98, gt=0, le=1)
+    """With a charging profile, the light-duty chargers deliver at least this share of
+    `light_duty_utilisation` over the year, not exactly all of it: the profile caps
+    every hour, so an exact annual value would force every hour to its cap."""
+
+    medium_heavy_duty_utilisation: float = Field(default=0.2, gt=0, le=1)
+    """Exact annual utilisation of the medium- and heavy-duty chargers (no hourly
+    profile)."""
+
 
 class EmbodiedEmissionsConfig(BaseModel):
     """
@@ -128,6 +143,28 @@ class EmbodiedEmissionsConfig(BaseModel):
 
     materials: EmbodiedMaterials = "conventional"
     """Materials of the light-duty vehicles."""
+
+
+class RetailPriceEquivalentConfig(BaseModel):
+    """
+    Investment costs of the new road vehicles at their manufacturing cost instead of
+    their retail price, `[retail_price_equivalent]` in TOML; retail prices if the
+    table is absent.
+
+    The retail price equivalent (RPE) is a vehicle's retail price over its direct
+    manufacturing cost: the difference pays the manufacturer's overhead, R&D and
+    warranty, transport, the dealer's margin and profit. The retail price divided by
+    it is the manufacturing cost. Applied to the NREL Transportation ATB prices;
+    motorcycles (GCAM) and intercity buses (REGEN) keep their retail prices.
+    """
+
+    model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    light_duty: float = Field(default=1.5, ge=1)
+    """RPE of cars and light trucks."""
+
+    medium_heavy_duty: float = Field(default=1.2, ge=1)
+    """RPE of medium and heavy trucks and buses."""
 
 
 class ProxiesConfig(BaseModel):
@@ -285,6 +322,10 @@ class CANOETransportationConfig(InheritsFromBase, CANOEModule):
     # Costs
     model_currency_year: int = inherit()
     """Year of the Canadian dollars the costs are written in. Inherited."""
+
+    retail_price_equivalent: RetailPriceEquivalentConfig | None = None
+    """Vehicle investment costs at manufacturing cost (retail price / RPE); retail
+    prices if the table is absent."""
 
     # Existing stock
     existing_capacity_tolerance: float = Field(default=0.001, ge=0)

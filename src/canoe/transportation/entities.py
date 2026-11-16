@@ -22,6 +22,7 @@ from canoe.canoe_objects.array_types import (
     RegionalValuesArray,
     RegionPeriodArray,
     RegionSeasonTodArray,
+    RegionVintageAgeArray,
     RegionVintageArray,
     RegionVintagePeriodArray,
 )
@@ -138,9 +139,17 @@ class VehicleParameters:
         to build a unit of capacity (the vehicle cycle), counted on new capacity
         only, so model periods only. Only the gases: the central emissions step adds
         the CO2 equivalent. A technology without rows has none.
+    survival_curve : pd.DataFrame
+        By technology, columns `age` (years since the vintage) and `fraction` (0-1):
+        the share of the vintage's capacity that survives at each age, starting at 1
+        at age 0 and ending at 0 (see `TechnologyEntity.with_survival_curve`). The
+        vintages with a curve retire along it instead of at the lifetime; existing
+        vintages too, so their existing capacity is then the capacity installed, not
+        the one surviving. A technology without rows has no curve.
     efficiency_notes, existing_capacity_notes, lifetime_notes,
     capacity_to_activity_notes, capacity_factor_notes, input_split_notes,
-    investment_cost_notes, variable_cost_notes, embodied_emission_notes : str
+    investment_cost_notes, variable_cost_notes, embodied_emission_notes,
+    survival_curve_notes : str
         Notes of the rows of each parameter.
     """
 
@@ -153,6 +162,7 @@ class VehicleParameters:
     investment_cost: pd.DataFrame
     variable_cost: pd.DataFrame
     embodied_emission: pd.DataFrame
+    survival_curve: pd.DataFrame
     efficiency_notes: str
     existing_capacity_notes: str
     lifetime_notes: str
@@ -162,6 +172,7 @@ class VehicleParameters:
     investment_cost_notes: str
     variable_cost_notes: str
     embodied_emission_notes: str
+    survival_curve_notes: str
 
 
 # NOTE: enum columns are filtered with `isin` (see `build_demand`)
@@ -220,7 +231,8 @@ def build_vehicle_technology(
     where it has existing capacity; a new technology has the model periods as
     vintages and an investment cost, and is written in the regions with an
     efficiency. Rows of `parameters` in other regions are ignored; None if no region
-    is left.
+    is left. Vintages with a survival curve retire along it; the lifetime still
+    holds for the others.
 
     params:
     - parameters: see `VehicleParameters`; only the rows of `technology` are read.
@@ -276,6 +288,9 @@ def build_vehicle_technology(
         rows_of_technology(parameters.embodied_emission, technology, vintages),
         regions,
     )
+    survival_curve = rows_in_regions(
+        rows_of_technology(parameters.survival_curve, technology, vintages), regions
+    )
     fuels = technology.powertrain.fuels()
     # Several inputs need a split, or the model would choose the mix
     several_fuels = len(fuels) > 1
@@ -322,6 +337,17 @@ def build_vehicle_technology(
         ),
         notes=parameters.lifetime_notes,
     )
+    if not survival_curve.empty:
+        entity = entity.with_survival_curve(
+            RegionVintageAgeArray(
+                regions, vintages, sorted(set(survival_curve["age"]))
+            ).fill_from_df(
+                survival_curve,
+                dims=["region", "vintage", "age"],
+                value_col="fraction",
+            ),
+            notes=parameters.survival_curve_notes,
+        )
     if not capacity_to_activity.empty:
         entity = entity.with_capacity_to_activity(
             RegionalValuesArray(regions).fill_from_df(
