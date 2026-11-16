@@ -13,6 +13,7 @@ from .dummy_parameters import (
     dummy_demands,
     dummy_infrastructure_parameters,
     dummy_notes,
+    dummy_range_shares,
     dummy_vehicle_parameters,
 )
 from .entities import (
@@ -20,11 +21,13 @@ from .entities import (
     build_demand,
     build_infrastructure_technologies,
     build_offroad_energy,
+    build_range_group,
     build_vehicle_technologies,
 )
 from .technology_catalog import (
     TransportDemand,
     infrastructure_technologies,
+    range_groups,
     vehicle_technologies,
 )
 from .validation import validate_db_against_config
@@ -92,7 +95,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             cfg.provinces,
             cfg.existing_periods,
             cfg.future_periods,
+            embodied_emissions=cfg.embodied_emissions is not None,
         )
+        range_shares = dummy_range_shares(vehicles, cfg.provinces, cfg.future_periods)
         infrastructure_parameters = dummy_infrastructure_parameters(
             infrastructure,
             cfg.provinces,
@@ -127,40 +132,60 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         offroad = demands.loc[
             demands["demand"].isin([TransportDemand.OffRoad]) & (demands["value"] > 0)
         ]
-        # TODO (step 3e, f): range-share groups, embodied emissions, survival curves
-        entities = TransportationEntities(
-            demands=[d for d in demand_entities if d is not None],
-            vehicles=build_vehicle_technologies(
-                vehicles,
-                vehicle_parameters,
-                cfg.provinces,
-                cfg.existing_periods,
-                cfg.future_periods,
-                sector_data_id,
-            ),
-            infrastructure=build_infrastructure_technologies(
-                infrastructure,
-                infrastructure_parameters,
-                cfg.provinces,
-                cfg.existing_periods,
-                cfg.future_periods,
-                sector_data_id,
-            ),
-            offroad_energy=build_offroad_energy(
+        vehicle_entities = build_vehicle_technologies(
+            vehicles,
+            vehicle_parameters,
+            cfg.provinces,
+            cfg.existing_periods,
+            cfg.future_periods,
+            sector_data_id,
+        )
+        # TODO (step 3f): survival curves, representative archetypes
+        infrastructure_entities = build_infrastructure_technologies(
+            infrastructure,
+            infrastructure_parameters,
+            cfg.provinces,
+            cfg.existing_periods,
+            cfg.future_periods,
+            sector_data_id,
+        )
+        offroad_energy = (
+            build_offroad_energy(
                 [p for p in cfg.provinces if p in set(offroad["region"])],
                 cfg.future_periods,
                 sector_data_id,
             )
             if not offroad.empty
-            else None,
+            else None
+        )
+        range_group_entities = [
+            build_range_group(
+                range_group,
+                range_shares,
+                vehicle_entities,
+                cfg.future_periods,
+                dummy_notes(),
+                sector_data_id,
+            )
+            for range_group in range_groups(cfg.range_representation)
+        ]
+        entities = TransportationEntities(
+            demands=[d for d in demand_entities if d is not None],
+            vehicles=vehicle_entities,
+            infrastructure=infrastructure_entities,
+            offroad_energy=offroad_energy,
+            range_groups=[g for g in range_group_entities if g is not None],
             data_id=sector_data_id,
         )
         logger.info(
             f"Building {len(entities.demands)} transportation demands, "
             + f"{len(entities.vehicles)} vehicle and "
-            + f"{len(entities.infrastructure)} infrastructure technologies"
+            + f"{len(entities.infrastructure)} infrastructure technologies, "
+            + f"{len(entities.range_groups)} range groups"
         )
         entities.build(db_conn)
 
-    # The fuels the technologies take, where they take them
-    return CANOEModuleOutput(fuel_imports=entities.fuel_imports())
+    # The fuels the technologies take, where they take them, and the gases they emit
+    return CANOEModuleOutput(
+        fuel_imports=entities.fuel_imports(), emissions=entities.emissions()
+    )

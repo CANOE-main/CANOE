@@ -7,7 +7,7 @@ from canoe_schema.sql import get_sql_schema
 from canoe_schema.v4_0 import OperatorCode
 
 from canoe.canoe_objects.technology import TechnologyEntity
-from canoe.common import CANOEFuel, CANOEProvince, CANOESector
+from canoe.common import CANOEEmission, CANOEFuel, CANOEProvince, CANOESector
 from canoe.common.naming import DatasetIdentifier
 from canoe.transportation.entities import (
     InfrastructureParameters,
@@ -16,6 +16,7 @@ from canoe.transportation.entities import (
     build_demand,
     build_infrastructure_technologies,
     build_offroad_energy,
+    build_range_group,
     build_vehicle_technologies,
     build_vehicle_technology,
 )
@@ -27,6 +28,7 @@ from canoe.transportation.technology_catalog import (
     TransportDemand,
     VehicleTechnology,
     infrastructure_technologies,
+    range_groups,
     vehicle_technologies,
 )
 
@@ -68,6 +70,11 @@ def db() -> sqlite3.Connection:
     db.executemany(
         "INSERT INTO time_of_day (sequence, tod, hours) VALUES (?, ?, 12)",
         [(0, "H01"), (1, "H02")],
+    )
+    # Registered by the central emissions step in the pipeline
+    db.executemany(
+        "INSERT INTO commodity_label (commodity) VALUES (?)",
+        [("co2",), ("ch4",), ("n2o",)],
     )
     return db
 
@@ -174,6 +181,18 @@ def _dummy_parameters(technologies: list[VehicleTechnology]) -> VehicleParameter
             ],
             columns=[*columns, "period", "cost"],
         ),
+        embodied_emission=pd.DataFrame(
+            [
+                (*k, emission, value)
+                for k in new_keys
+                if k[1] in (TransportClass.Cars, TransportClass.HeavyTrucks)
+                for emission, value in [
+                    (CANOEEmission.CO2, 10.0),
+                    (CANOEEmission.CH4, 0.02),
+                ]
+            ],
+            columns=[*columns, "emission", "value"],
+        ),
         efficiency_notes="dummy efficiency",
         existing_capacity_notes="dummy stock",
         lifetime_notes="dummy lifetime",
@@ -182,6 +201,7 @@ def _dummy_parameters(technologies: list[VehicleTechnology]) -> VehicleParameter
         input_split_notes="dummy input split",
         investment_cost_notes="dummy investment cost",
         variable_cost_notes="dummy variable cost",
+        embodied_emission_notes="dummy embodied emissions",
     )
 
 
@@ -208,6 +228,7 @@ def _offroad_entities() -> TransportationEntities:
         ),
         infrastructure=[],
         offroad_energy=build_offroad_energy(REGIONS, MODEL_PERIODS, DATA_ID),
+        range_groups=[],
         data_id=DATA_ID,
     )
 
@@ -241,6 +262,7 @@ def _road_entities(technologies: list[VehicleTechnology]) -> TransportationEntit
         ),
         infrastructure=[],
         offroad_energy=None,
+        range_groups=[],
         data_id=DATA_ID,
     )
 
@@ -264,19 +286,54 @@ def _all_entities(ranges: RangeRepresentation) -> TransportationEntities:
         for d in TransportDemand
     ]
     technologies = vehicle_technologies(ranges)
+    vehicles = build_vehicle_technologies(
+        technologies,
+        _dummy_parameters(technologies),
+        REGIONS,
+        EXISTING_PERIODS,
+        MODEL_PERIODS,
+        DATA_ID,
+    )
+    groups = [
+        build_range_group(
+            group,
+            _range_shares(technologies),
+            vehicles,
+            MODEL_PERIODS,
+            "dummy shares",
+            DATA_ID,
+        )
+        for group in range_groups(ranges)
+    ]
     return TransportationEntities(
         demands=[d for d in demands if d is not None],
-        vehicles=build_vehicle_technologies(
-            technologies,
-            _dummy_parameters(technologies),
-            REGIONS,
-            EXISTING_PERIODS,
-            MODEL_PERIODS,
-            DATA_ID,
-        ),
+        vehicles=vehicles,
         infrastructure=_infrastructure(_dummy_infrastructure_parameters()),
         offroad_energy=build_offroad_energy(REGIONS, MODEL_PERIODS, DATA_ID),
+        range_groups=[g for g in groups if g is not None],
         data_id=DATA_ID,
+    )
+
+
+def _range_shares(technologies: list[VehicleTechnology]) -> pd.DataFrame:
+    """Dummy shares: BEV150 to BEV400 0.1, 0.2, 0.3, 0.4; PHEV35 and 50 0.5 each"""
+    shares = {
+        Powertrain.BatteryElectric150: 0.1,
+        Powertrain.BatteryElectric200: 0.2,
+        Powertrain.BatteryElectric300: 0.3,
+        Powertrain.BatteryElectric400: 0.4,
+        Powertrain.GasolinePlugInHybrid35: 0.5,
+        Powertrain.GasolinePlugInHybrid50: 0.5,
+    }
+    return pd.DataFrame(
+        [
+            (region, t.transport_class, t.powertrain, period, shares[t.powertrain])
+            for t in technologies
+            if t.powertrain in shares
+            for region in REGIONS
+            for period in MODEL_PERIODS
+        ],
+        columns=["region", "transport_class", "powertrain", "vintage", "share"],
     )
 
 
@@ -788,3 +845,104 @@ class TestInfrastructure:
         )
         with pytest.raises(ValueError, match="T_LDV_CHRG-EXS: no capacity to act"):
             _infrastructure(parameters)
+
+
+class TestRangeGroups:
+    def test_a_bev_and_a_phev_group_per_light_duty_class(self, db: sqlite3.Connection):
+        _all_entities(RangeRepresentation.NewCapacityShares).build(db)
+
+        assert db.execute(
+            "SELECT group_name, COUNT(*) FROM tech_group_member "
+            + "GROUP BY group_name ORDER BY group_name"
+        ).fetchall() == [
+            ("T_LDV_C_BEV_RANGES", 4),
+            ("T_LDV_C_GSL_PHEV_RANGES", 2),
+            ("T_LDV_LTF_BEV_RANGES", 4),
+            ("T_LDV_LTF_GSL_PHEV_RANGES", 2),
+            ("T_LDV_LTP_BEV_RANGES", 4),
+            ("T_LDV_LTP_GSL_PHEV_RANGES", 2),
+        ]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    def test_lower_bounds_on_each_range(self, db: sqlite3.Connection):
+        _all_entities(RangeRepresentation.NewCapacityShares).build(db)
+
+        assert db.execute(
+            "SELECT sub_group, operator, share FROM limit_new_capacity_share "
+            + "WHERE super_group = 'T_LDV_C_BEV_RANGES' AND region = 'ON' "
+            + "AND vintage = 2025 ORDER BY sub_group"
+        ).fetchall() == [
+            ("T_LDV_C_BEV150-NEW", "ge", 0.1),
+            ("T_LDV_C_BEV200-NEW", "ge", 0.2),
+            ("T_LDV_C_BEV300-NEW", "ge", 0.3),
+            ("T_LDV_C_BEV400-NEW", "ge", 0.4),
+        ]
+
+    @pytest.mark.parametrize(
+        "ranges",
+        [
+            RangeRepresentation.Unconstrained,
+            RangeRepresentation.RepresentativeArchetype,
+        ],
+    )
+    def test_no_groups_in_the_other_modes(
+        self, db: sqlite3.Connection, ranges: RangeRepresentation
+    ):
+        _all_entities(ranges).build(db)
+
+        assert db.execute("SELECT COUNT(*) FROM tech_group").fetchone() == (0,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM limit_new_capacity_share"
+        ).fetchone() == (0,)
+
+    def test_only_built_members(self):
+        technologies = vehicle_technologies(RangeRepresentation.NewCapacityShares)
+        without_bev400 = [
+            t for t in technologies if t.powertrain is not Powertrain.BatteryElectric400
+        ]
+        vehicles = build_vehicle_technologies(
+            without_bev400,
+            _dummy_parameters(without_bev400),
+            REGIONS,
+            EXISTING_PERIODS,
+            MODEL_PERIODS,
+            DATA_ID,
+        )
+        group = build_range_group(
+            range_groups(RangeRepresentation.NewCapacityShares)[0],
+            _range_shares(technologies),
+            vehicles,
+            MODEL_PERIODS,
+            "dummy shares",
+            DATA_ID,
+        )
+        assert group is not None
+        assert "T_LDV_C_BEV400-NEW" not in group.members
+
+
+class TestEmbodiedEmissions:
+    def test_gases_per_thousand_new_vehicles(self, db: sqlite3.Connection):
+        _all_entities(RangeRepresentation.NewCapacityShares).build(db)
+
+        assert db.execute(
+            "SELECT emis_comm, value, units FROM emission_embodied "
+            + "WHERE tech = 'T_HDV_T_DSL-NEW' AND region = 'ON' AND vintage = 2025 "
+            + "ORDER BY emis_comm"
+        ).fetchall() == [
+            ("ch4", 0.02, "kt/thousand vehicles"),
+            ("co2", 10.0, "kt/thousand vehicles"),
+        ]
+        assert db.execute(
+            "SELECT COUNT(*) FROM emission_embodied WHERE tech LIKE '%-EXS'"
+        ).fetchone() == (0,)
+
+    def test_declared_for_the_emissions_step(self):
+        entities = _all_entities(RangeRepresentation.NewCapacityShares)
+        assert {d.emission for d in entities.emissions()} == {
+            CANOEEmission.CO2,
+            CANOEEmission.CH4,
+        }
+        assert {d.sector for d in entities.emissions()} == {CANOESector.Transportation}
+
+    def test_nothing_declared_without_embodied_emissions(self):
+        assert _offroad_entities().emissions() == []

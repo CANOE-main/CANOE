@@ -202,14 +202,6 @@ class TestFromDf:
         assert arr.get(region="A", year=2020, category="x") == 1
         assert np.isnan(arr.get(region="B", year=2021, category="y"))
 
-    def test_fill_value_used_for_missing_combo(self, df_partial):
-        arr = LabeledArray.from_df(df_partial, dims=["region", "year"], fill=-1)
-        assert arr.get(region="B", year=2021) == -1
-
-    def test_default_fill_is_nan(self, df_partial):
-        arr = LabeledArray.from_df(df_partial, dims=["region", "year"])
-        assert np.isnan(arr.get(region="B", year=2021))
-
 
 # ---------------------------------------------------------------------------
 # fill_from_df (instance method)

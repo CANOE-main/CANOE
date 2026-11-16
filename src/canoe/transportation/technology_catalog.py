@@ -215,6 +215,25 @@ class Powertrain(StrEnum):
         }
         return fuels[self]
 
+    def range_family(self) -> "Powertrain | None":
+        """
+        The powertrain of all ranges that a range variant belongs to (BEV for BEV150
+        to BEV400, GSL_PHEV for GSL_PHEV35 and GSL_PHEV50); None for the others.
+
+        >>> Powertrain.BatteryElectric300.range_family()
+        <Powertrain.BatteryElectric: 'BEV'>
+        """
+        P = Powertrain
+        families = {
+            P.BatteryElectric150: P.BatteryElectric,
+            P.BatteryElectric200: P.BatteryElectric,
+            P.BatteryElectric300: P.BatteryElectric,
+            P.BatteryElectric400: P.BatteryElectric,
+            P.GasolinePlugInHybrid35: P.GasolinePlugInHybrid,
+            P.GasolinePlugInHybrid50: P.GasolinePlugInHybrid,
+        }
+        return families.get(self)
+
     def is_plug_in_hybrid(self) -> bool:
         """Plug-in hybrid electric vehicle."""
         return self in (
@@ -647,6 +666,57 @@ def infrastructure_technologies() -> list[InfrastructureTechnology]:
         for existing in (True, False)
         if not existing or infrastructure.has_existing_stock()
     ]
+
+
+@dataclass(frozen=True)
+class RangeGroup:
+    """
+    The new BEVs (or PHEVs) of one class, one technology per range, whose shares of
+    the group's new capacity are limited.
+
+    Examples
+    --------
+    >>> group = RangeGroup(TransportClass.Cars, Powertrain.GasolinePlugInHybrid)
+    >>> group.name()
+    'T_LDV_C_GSL_PHEV_RANGES'
+    >>> [t.name() for t in group.members()]
+    ['T_LDV_C_GSL_PHEV35-NEW', 'T_LDV_C_GSL_PHEV50-NEW']
+    """
+
+    transport_class: TransportClass
+    family: Powertrain
+
+    def name(self) -> str:
+        return f"T_{self.transport_class.code()}_{self.family.value}_RANGES"
+
+    def members(self) -> list[VehicleTechnology]:
+        """The new technologies of the class, one per range of the family"""
+        ranges = RangeRepresentation.NewCapacityShares
+        return [
+            VehicleTechnology(self.transport_class, powertrain, False)
+            for powertrain in self.transport_class.new_powertrains(ranges)
+            if powertrain.range_family() is self.family
+        ]
+
+
+def range_groups(ranges: RangeRepresentation) -> list[RangeGroup]:
+    """
+    The range groups whose shares are limited: a BEV and a PHEV group per
+    light-duty class with range variants, for `new_capacity_shares` only.
+
+    >>> [g.name() for g in range_groups(RangeRepresentation.NewCapacityShares)][:2]
+    ['T_LDV_C_BEV_RANGES', 'T_LDV_C_GSL_PHEV_RANGES']
+    >>> range_groups(RangeRepresentation.Unconstrained)
+    []
+    """
+    if ranges is not RangeRepresentation.NewCapacityShares:
+        return []
+    groups = [
+        RangeGroup(transport_class, family)
+        for transport_class in TransportClass
+        for family in (Powertrain.BatteryElectric, Powertrain.GasolinePlugInHybrid)
+    ]
+    return [group for group in groups if group.members()]
 
 
 def vehicle_technologies(ranges: RangeRepresentation) -> list[VehicleTechnology]:

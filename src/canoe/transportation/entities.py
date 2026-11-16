@@ -29,13 +29,26 @@ from canoe.canoe_objects.commodity import FuelCommodityEntity, PhysicalCommodity
 from canoe.canoe_objects.demand import DemandEntity, DemandSeriesArray
 from canoe.canoe_objects.fuel_imports import declare_fuel_imports
 from canoe.canoe_objects.technology import TechnologyEntity
-from canoe.common import CANOEFuel, CANOEFuelImport, CANOEProvince, CANOESector
-from canoe.common.naming import DatasetIdentifier, get_fuel_commodity_in_sector
+from canoe.canoe_objects.technology_group import TechnologyGroupEntity
+from canoe.common import (
+    CANOEEmission,
+    CANOEEmissionDeclaration,
+    CANOEFuel,
+    CANOEFuelImport,
+    CANOEProvince,
+    CANOESector,
+)
+from canoe.common.naming import (
+    DatasetIdentifier,
+    get_emission_commodity_name,
+    get_fuel_commodity_in_sector,
+)
 
 from .technology_catalog import (
     Infrastructure,
     InfrastructureTechnology,
     Powertrain,
+    RangeGroup,
     TransportClass,
     TransportDemand,
     VehicleTechnology,
@@ -120,9 +133,14 @@ class VehicleParameters:
     variable_cost : pd.DataFrame
         By technology, columns `period` and `cost`: M$ per unit of activity; periods
         while the vintage is alive. A technology without rows has no variable cost.
+    embodied_emission : pd.DataFrame
+        By technology, columns `emission` (`CANOEEmission`) and `value`: kt emitted
+        to build a unit of capacity (the vehicle cycle), counted on new capacity
+        only, so model periods only. Only the gases: the central emissions step adds
+        the CO2 equivalent. A technology without rows has none.
     efficiency_notes, existing_capacity_notes, lifetime_notes,
     capacity_to_activity_notes, capacity_factor_notes, input_split_notes,
-    investment_cost_notes, variable_cost_notes : str
+    investment_cost_notes, variable_cost_notes, embodied_emission_notes : str
         Notes of the rows of each parameter.
     """
 
@@ -134,6 +152,7 @@ class VehicleParameters:
     input_split: pd.DataFrame
     investment_cost: pd.DataFrame
     variable_cost: pd.DataFrame
+    embodied_emission: pd.DataFrame
     efficiency_notes: str
     existing_capacity_notes: str
     lifetime_notes: str
@@ -142,6 +161,7 @@ class VehicleParameters:
     input_split_notes: str
     investment_cost_notes: str
     variable_cost_notes: str
+    embodied_emission_notes: str
 
 
 # NOTE: enum columns are filtered with `isin` (see `build_demand`)
@@ -252,6 +272,10 @@ def build_vehicle_technology(
     variable_cost = rows_in_regions(
         rows_of_technology(parameters.variable_cost, technology, vintages), regions
     )
+    embodied_emission = rows_in_regions(
+        rows_of_technology(parameters.embodied_emission, technology, vintages),
+        regions,
+    )
     fuels = technology.powertrain.fuels()
     # Several inputs need a split, or the model would choose the mix
     several_fuels = len(fuels) > 1
@@ -357,6 +381,18 @@ def build_vehicle_technology(
             ),
             notes=parameters.variable_cost_notes,
             units=f"M$/{demand.units()}",
+        )
+    for emission in CANOEEmission:
+        rows = embodied_emission.loc[embodied_emission["emission"].isin([emission])]
+        if rows.empty:
+            continue
+        entity = entity.with_embodied_emission(
+            get_emission_commodity_name(emission),
+            RegionVintageArray(regions, vintages).fill_from_df(
+                rows, dims=["region", "vintage"], value_col="value"
+            ),
+            notes=parameters.embodied_emission_notes,
+            units=f"kt/{capacity_units}",
         )
     return entity
 
@@ -666,6 +702,56 @@ def build_infrastructure_technologies(
     return [entity for entity in entities if entity is not None]
 
 
+def build_range_group(
+    group: RangeGroup,
+    shares: pd.DataFrame,
+    vehicles: list[TechnologyEntity],
+    model_periods: list[int],
+    notes: str,
+    data_id: DatasetIdentifier,
+) -> TechnologyGroupEntity | None:
+    """
+    The range group `group` (see `RangeGroup`): its members that were built, each
+    with a lower bound (`ge`) on its share of the group's new capacity, in the
+    regions where it is built. With bounds adding up to 1, they act as fixed shares.
+    None if no member was built.
+
+    params:
+    - shares: columns `region`, `transport_class`, `powertrain` (the range
+      variant), `vintage` (model periods) and `share` (0-1); only the rows of the
+      group's members are read. Not modified.
+    - vehicles: the vehicle technologies built (see `build_vehicle_technologies`)
+    - notes: notes of the group and of the share rows
+    """
+    built = {vehicle.name: vehicle for vehicle in vehicles}
+    members = [m for m in group.members() if m.name() in built]
+    if not members:
+        return None
+    entity = TechnologyGroupEntity(
+        group.name(),
+        [m.name() for m in members],
+        data_id,
+        notes=f"new {group.family.value} of {group.transport_class.value}, by range",
+    )
+    for member in members:
+        vehicle = built[member.name()]
+        regions = vehicle.input_regions(vehicle.inputs[0])
+        rows = rows_in_regions(
+            rows_of_technology(shares, member, model_periods), regions
+        )
+        if rows.empty:
+            continue
+        entity = entity.with_limit_new_capacity_share(
+            member.name(),
+            RegionVintageArray(regions, model_periods).fill_from_df(
+                rows, dims=["region", "vintage"], value_col="share"
+            ),
+            operator=OperatorCode.GE,
+            notes=notes,
+        )
+    return entity
+
+
 def build_offroad_energy(
     regions: list[CANOEProvince],
     model_periods: list[int],
@@ -705,13 +791,15 @@ class TransportationEntities:
     """
     Everything the transportation sector writes. `build` writes, in order: the
     demands, the commodities the technologies take or supply (the sector's fuels and
-    the outputs of chargers and H2 stations), then the technologies.
+    the outputs of chargers and H2 stations), the technologies, then the range
+    groups (their members must exist).
     """
 
     demands: list[DemandEntity]
     vehicles: list[TechnologyEntity]
     infrastructure: list[TechnologyEntity]
     offroad_energy: TechnologyEntity | None
+    range_groups: list[TechnologyGroupEntity]
     data_id: DatasetIdentifier
 
     def technology_entities(self) -> list[TechnologyEntity]:
@@ -727,6 +815,22 @@ class TransportationEntities:
         return declare_fuel_imports(
             CANOESector.Transportation, self.technology_entities()
         )
+
+    def emissions(self) -> list[CANOEEmissionDeclaration]:
+        """
+        The gases the technologies emit (embodied emissions of new vehicles), for the
+        central emissions step to check and convert to CO2 equivalent.
+        """
+        written = {
+            commodity
+            for technology in self.technology_entities()
+            for commodity in technology.embodied_emissions
+        }
+        return [
+            CANOEEmissionDeclaration(CANOESector.Transportation, emission)
+            for emission in CANOEEmission
+            if get_emission_commodity_name(emission) in written
+        ]
 
     def build(self, db_conn: Connection):
         """
@@ -756,3 +860,5 @@ class TransportationEntities:
                 ).build(db_conn)
         for technology in self.technology_entities():
             technology.build(db_conn)
+        for group in self.range_groups:
+            group.build(db_conn)

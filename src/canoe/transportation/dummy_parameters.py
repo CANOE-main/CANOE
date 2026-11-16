@@ -12,7 +12,7 @@ each demand in the first model period, and the chargers' forced output is small.
 import pandas as pd
 from canoe_schema.v4_0 import OperatorCode
 
-from canoe.common import CANOEFuel, CANOEProvince
+from canoe.common import CANOEEmission, CANOEFuel, CANOEProvince
 from canoe.common.time_slices import TimeSlice
 
 from .entities import InfrastructureParameters, VehicleParameters
@@ -60,6 +60,7 @@ def dummy_vehicle_parameters(
     provinces: list[CANOEProvince],
     existing_periods: list[int],
     model_periods: list[int],
+    embodied_emissions: bool,
 ) -> VehicleParameters:
     """
     Dummy parameters of `technologies`:
@@ -73,10 +74,24 @@ def dummy_vehicle_parameters(
     - plug-in hybrids: 60% fuel, 40% electricity
     - investment cost 30 M$ per thousand vehicles (road) or 5 M$ per unit of yearly
       service; variable cost 1 M$ per unit of activity while alive
+    - if `embodied_emissions`: 10 kt CO2, 0.02 kt CH4 and 0.001 kt N2O per thousand
+      new light-duty vehicles and trucks (the classes the old module covered)
 
     params:
     - demands: as `dummy_demands`
     """
+    embodied = {
+        CANOEEmission.CO2: 10.0,
+        CANOEEmission.CH4: 0.02,
+        CANOEEmission.N2O: 0.001,
+    }
+    embodied_classes = [
+        TransportClass.Cars,
+        TransportClass.PassengerLightTrucks,
+        TransportClass.FreightLightTrucks,
+        TransportClass.MediumTrucks,
+        TransportClass.HeavyTrucks,
+    ]
     first, last_existing = model_periods[0], existing_periods[-1]
     C = TransportClass
     capacity_to_activity = {
@@ -195,6 +210,17 @@ def dummy_vehicle_parameters(
             ],
             columns=[*columns, "period", "cost"],
         ),
+        embodied_emission=pd.DataFrame(
+            [
+                (*row(r, t, v), emission, value)
+                for r, t, v in keys
+                if embodied_emissions
+                and not t.existing
+                and t.transport_class in embodied_classes
+                for emission, value in embodied.items()
+            ],
+            columns=[*columns, "emission", "value"],
+        ),
         efficiency_notes=notes,
         existing_capacity_notes=notes,
         lifetime_notes=notes,
@@ -203,6 +229,41 @@ def dummy_vehicle_parameters(
         input_split_notes=notes,
         investment_cost_notes=notes,
         variable_cost_notes=notes,
+        embodied_emission_notes=notes,
+    )
+
+
+def dummy_range_shares(
+    technologies: list[VehicleTechnology],
+    provinces: list[CANOEProvince],
+    model_periods: list[int],
+) -> pd.DataFrame:
+    """
+    Equal shares of the ranges of each family (e.g. 0.25 for each of BEV150 to
+    BEV400), in every region and model period.
+
+    Returns columns `region`, `transport_class`, `powertrain`, `vintage` and `share`.
+    """
+    variants = [t for t in technologies if t.powertrain.range_family() is not None]
+
+    def share(technology: VehicleTechnology) -> float:
+        family = technology.powertrain.range_family()
+        siblings = [
+            t
+            for t in variants
+            if t.transport_class is technology.transport_class
+            and t.powertrain.range_family() is family
+        ]
+        return 1.0 / len(siblings)
+
+    return pd.DataFrame(
+        [
+            (region, t.transport_class, t.powertrain, period, share(t))
+            for t in variants
+            for region in provinces
+            for period in model_periods
+        ],
+        columns=["region", "transport_class", "powertrain", "vintage", "share"],
     )
 
 
