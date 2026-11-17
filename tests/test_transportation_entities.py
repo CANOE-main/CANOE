@@ -1033,6 +1033,22 @@ class TestSurvivalCurves:
             "SELECT DISTINCT tech, lifetime FROM lifetime_process ORDER BY tech"
         ).fetchall() == [("T_LDV_C_GSL-EXS", 20.0), ("T_LDV_C_GSL-NEW", 20.0)]
 
+    def test_only_in_the_vintages_built(self):
+        technology = self.CARS[0]
+        parameters = _dummy_parameters([technology])
+        only_2020 = parameters.efficiency["vintage"] == 2020
+        parameters = replace(
+            parameters,
+            efficiency=parameters.efficiency[only_2020],
+            survival_curve=_survival_curve([technology]),
+        )
+        entity = build_vehicle_technology(
+            technology, parameters, REGIONS, EXISTING_PERIODS, MODEL_PERIODS, DATA_ID
+        )
+        assert entity is not None and entity.survival_curve is not None
+        records = entity.survival_curve.values.to_records()
+        assert {r["vintage"] for r in records} == {2020}
+
     def test_technologies_without_a_curve_keep_their_lifetime(
         self, db: sqlite3.Connection
     ):

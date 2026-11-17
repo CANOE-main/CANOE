@@ -54,7 +54,11 @@ class TestDefaultConfig:
         assert config.range_representation == RangeRepresentation.NewCapacityShares
         assert not config.lifetimes.survival_curves
         assert config.chargers.charging_profile == "nhts"
+        assert config.chargers.light_duty_utilisation == 0.2
+        assert config.chargers.light_duty_utilisation_floor == 0.98
         assert config.embodied_emissions is not None
+        assert config.retail_price_equivalent is not None
+        assert config.retail_price_equivalent.light_duty == 1.5
         assert config.proxies.fuel_shares == {
             CANOEProvince.ALBERTA: "CA",
             CANOEProvince.NEWFOUNDLAND_AND_LABRADOR: "CA",
@@ -63,10 +67,13 @@ class TestDefaultConfig:
 
     def test_optional_tables(self, base: CANOEBaseConfig):
         raw = _raw()
+        # TOML has no null: leaving a table or key out turns it off
         del raw["embodied_emissions"]
-        raw["chargers"] = {"charging_profile": None}
+        del raw["retail_price_equivalent"]
+        del raw["chargers"]["charging_profile"]
         config = resolve_sector_config(raw, base)
         assert config.embodied_emissions is None
+        assert config.retail_price_equivalent is None
         assert config.chargers.charging_profile is None
 
 

@@ -9,13 +9,15 @@ The values are sized so the model can be feasible: the existing stock serves hal
 each demand in the first model period, and the chargers' forced output is small.
 """
 
+import numpy as np
 import pandas as pd
-from canoe_schema.v4_0 import OperatorCode
 
 from canoe.common import CANOEEmission, CANOEFuel, CANOEProvince
 from canoe.common.time_slices import TimeSlice
 
+from .costs import manufacturing_costs
 from .entities import InfrastructureParameters, VehicleParameters
+from .infrastructure import charger_capacity_factors, charging_capacity_factors
 from .technology_catalog import (
     Infrastructure,
     InfrastructureTechnology,
@@ -30,29 +32,70 @@ def dummy_notes() -> str:
     return "DUMMY placeholder (D7), not data"
 
 
-def dummy_demands(
-    provinces: list[CANOEProvince], model_periods: list[int]
-) -> pd.DataFrame:
+def dummy_base_demands(provinces: list[CANOEProvince]) -> pd.DataFrame:
     """
-    100 billion passenger-km or tonne-km of every demand (50 PJ off-road) in the
-    first model period, growing 1% a year.
+    100 billion passenger-km or tonne-km of every demand (50 PJ off-road) in the base
+    year.
 
-    Returns columns `region`, `period`, `demand` (`TransportDemand`) and `value`.
+    Returns columns `region`, `demand` (`TransportDemand`) and `value`.
     """
-    first = model_periods[0]
-    rows = [
-        (
-            region,
-            period,
-            demand,
-            (50.0 if demand is TransportDemand.OffRoad else 100.0)
-            * 1.01 ** (period - first),
-        )
-        for region in provinces
-        for period in model_periods
-        for demand in TransportDemand
-    ]
-    return pd.DataFrame(rows, columns=["region", "period", "demand", "value"])
+    return pd.DataFrame(
+        [
+            (region, demand, 50.0 if demand is TransportDemand.OffRoad else 100.0)
+            for region in provinces
+            for demand in TransportDemand
+        ],
+        columns=["region", "demand", "value"],
+    )
+
+
+def dummy_gdp_series() -> pd.DataFrame:
+    """
+    A national GDP growing 1% a year from 2000 to 2100, as the series tables of
+    `canoe.common.projections` (columns `region`, `year`, `value`, `source`).
+    """
+    return pd.DataFrame(
+        [(None, year, 1.01 ** (year - 2000), "DUMMY") for year in range(2000, 2101)],
+        columns=["region", "year", "value", "source"],
+    )
+
+
+def dummy_car_growth_rates(provinces: list[CANOEProvince]) -> pd.DataFrame:
+    """
+    Cars growing 1.5% a year in every province (option `car_demand =
+    "extrapolated"`). Returns columns `region` and `rate`.
+    """
+    return pd.DataFrame(
+        [(region, 0.015) for region in provinces], columns=["region", "rate"]
+    )
+
+
+def dummy_source_survival() -> pd.Series:
+    """
+    A source survival curve stopping at 25 years with 4% still on the road: a
+    Weibull curve (shape 3, scale 17 years), retiring faster with age, median 16
+    years.
+    """
+    return pd.Series(
+        [float(np.exp(-((age / 17) ** 3))) for age in range(26)], index=range(26)
+    )
+
+
+def dummy_fixed_lifetimes(provinces: list[CANOEProvince]) -> pd.DataFrame:
+    """
+    Lifetimes of the classes without a survival curve: 15 years (motorcycles,
+    buses), 30 (air, rail, marine). Returns columns `region`, `transport_class` and
+    `lifetime`.
+    """
+    return pd.DataFrame(
+        [
+            (region, c, 15.0 if c.is_road() else 30.0)
+            for region in provinces
+            for c in TransportClass
+            if not c.has_survival_curve()
+        ],
+        columns=["region", "transport_class", "lifetime"],
+    )
 
 
 def dummy_vehicle_parameters(
@@ -61,8 +104,10 @@ def dummy_vehicle_parameters(
     provinces: list[CANOEProvince],
     existing_periods: list[int],
     model_periods: list[int],
+    lifetime: pd.DataFrame,
+    survival_curve: pd.DataFrame,
+    retail_price_equivalent: tuple[float, float] | None,
     embodied_emissions: bool,
-    survival_curves: bool,
 ) -> VehicleParameters:
     """
     Dummy parameters of `technologies`:
@@ -70,21 +115,22 @@ def dummy_vehicle_parameters(
       fuels) per PJ, every vintage
     - existing capacity, in the last existing vintage only: each existing powertrain
       of a class serves an equal share of half the class's first-period demand
-    - lifetime 15 years (road), 30 (air, rail, marine)
     - capacity to activity of `road_capacity_to_activity` (road), capacity factor
       0.02 (road)
     - plug-in hybrids: 60% fuel, 40% electricity
-    - investment cost 30 M$ per thousand vehicles (road) or 5 M$ per unit of yearly
-      service; variable cost 1 M$ per unit of activity while alive
+    - investment cost: retail price 45 M$ per thousand vehicles (road), as
+      manufacturing cost (`costs.manufacturing_costs`) with a
+      `retail_price_equivalent` (light-duty, medium/heavy-duty), except motorcycles
+      and intercity buses (not ATB prices); 5 M$ per unit of yearly service (air,
+      rail, marine)
+    - variable cost 1 M$ per unit of activity while alive (until the end of its
+      survival curve, else its lifetime)
     - if `embodied_emissions`: 10 kt CO2, 0.02 kt CH4 and 0.001 kt N2O per thousand
       new light-duty vehicles and trucks (the classes the old module covered)
-    - if `survival_curves`: every vintage of the classes with a curve (see
-      `TransportClass.has_survival_curve`) survives 100% at 0 years, 80% at 10, 50% at
-      15 (the lifetime) and 0% at 20; the existing capacity stays the same (the stock
-      is 1 year old at most)
 
     params:
-    - demands: as `dummy_demands`
+    - demands: projected, columns `region`, `period`, `demand`, `value`
+    - lifetime, survival_curve: the frames of `VehicleParameters`, kept as they are
     """
     embodied = {
         CANOEEmission.CO2: 10.0,
@@ -105,20 +151,14 @@ def dummy_vehicle_parameters(
         row.transport_class: row.capacity_to_activity for row in road_c2a.itertuples()
     }
     capacity_factor = 0.02
-
-    survival = [(0, 1.0), (10, 0.8), (15, 0.5), (20, 0.0)]
-
-    def lifetime(transport_class: TransportClass) -> float:
-        return 15.0 if transport_class.is_road() else 30.0
-
-    def has_curve(technology: VehicleTechnology) -> bool:
-        return survival_curves and technology.transport_class.has_survival_curve()
-
-    def end_of_life(technology: VehicleTechnology) -> float:
-        """Years until no vehicle of a vintage is left"""
-        if has_curve(technology):
-            return survival[-1][0]
-        return lifetime(technology.transport_class)
+    # Years until no vehicle of a vintage is left, by class (the same everywhere)
+    end_of_life = {
+        row.transport_class: row.lifetime for row in lifetime.itertuples()
+    } | {
+        transport_class: float(rows["age"].max())
+        for transport_class, rows in survival_curve.groupby("transport_class")
+    }
+    not_atb = [TransportClass.Motorcycles, TransportClass.IntercityBuses]
 
     def efficiency(technology: VehicleTechnology) -> float:
         fuels = technology.powertrain.fuels()
@@ -159,6 +199,25 @@ def dummy_vehicle_parameters(
         return (region, t.transport_class, t.powertrain, vintage)
 
     road_classes = [c for c in TransportClass if c.is_road()]
+    retail = pd.DataFrame(
+        [
+            (*row(r, t, v), 45.0 if t.transport_class.is_road() else 5.0)
+            for r, t, v in keys
+            if not t.existing
+        ],
+        columns=[*columns, "cost"],
+    )
+    atb = retail["transport_class"].isin([c for c in road_classes if c not in not_atb])
+    investment_cost = (
+        retail
+        if retail_price_equivalent is None
+        else pd.concat(
+            [
+                manufacturing_costs(retail.loc[atb], *retail_price_equivalent),
+                retail.loc[~atb],
+            ]
+        )
+    )
     notes = dummy_notes()
     return VehicleParameters(
         efficiency=pd.DataFrame(
@@ -173,10 +232,7 @@ def dummy_vehicle_parameters(
             ],
             columns=[*columns, "capacity"],
         ),
-        lifetime=pd.DataFrame(
-            [(r, c, lifetime(c)) for r in provinces for c in TransportClass],
-            columns=["region", "transport_class", "lifetime"],
-        ),
+        lifetime=lifetime,
         capacity_to_activity=road_c2a,
         capacity_factor=pd.DataFrame(
             [(r, c, capacity_factor) for r in provinces for c in road_classes],
@@ -200,20 +256,13 @@ def dummy_vehicle_parameters(
                 "share",
             ],
         ),
-        investment_cost=pd.DataFrame(
-            [
-                (*row(r, t, v), 30.0 if t.transport_class.is_road() else 5.0)
-                for r, t, v in keys
-                if not t.existing
-            ],
-            columns=[*columns, "cost"],
-        ),
+        investment_cost=investment_cost,
         variable_cost=pd.DataFrame(
             [
                 (*row(r, t, v), period, 1.0)
                 for r, t, v in keys
                 for period in model_periods
-                if v <= period < v + end_of_life(t)
+                if v <= period < v + end_of_life[t.transport_class]
             ],
             columns=[*columns, "period", "cost"],
         ),
@@ -228,15 +277,7 @@ def dummy_vehicle_parameters(
             ],
             columns=[*columns, "emission", "value"],
         ),
-        survival_curve=pd.DataFrame(
-            [
-                (*row(r, t, v), age, fraction)
-                for r, t, v in keys
-                if has_curve(t)
-                for age, fraction in survival
-            ],
-            columns=[*columns, "age", "fraction"],
-        ),
+        survival_curve=survival_curve,
         efficiency_notes=notes,
         existing_capacity_notes=notes,
         lifetime_notes=notes,
@@ -299,13 +340,11 @@ def dummy_infrastructure_parameters(
     - efficiency 1 (chargers), 0.995 (H2 stations)
     - existing chargers: 0.01 GW in the last existing vintage
     - lifetime 15 years (chargers), 10 (H2 stations)
-    - chargers: capacity to activity 31.536 PJ/GW; annual capacity factor exactly
-      `medium_heavy_duty_utilisation` (medium/heavy-duty), and for the light-duty
-      ones at least `light_duty_utilisation_floor` × `light_duty_utilisation` with a
-      profile, exactly `light_duty_utilisation` without
-    - charging profile: 1.6 × `light_duty_utilisation` overnight (19:00 to 07:00),
-      0.4 × during the day (mean: the utilisation), in every time slice of
-      `time_slices`; None for no profile
+    - chargers: capacity to activity 31.536 PJ/GW; annual capacity factors of
+      `infrastructure.charger_capacity_factors`
+    - charging profile: a load 4 times higher overnight (19:00 to 07:00) than
+      during the day in every time slice of `time_slices`, scaled to the light-duty
+      utilisation (`infrastructure.charging_capacity_factors`); None for no profile
     - investment cost 500 M$/GW (chargers), 20 M$ per PJ/y (H2 stations); fixed cost
       10 M$/GW or 1 M$ per PJ/y and year while alive
     """
@@ -331,19 +370,21 @@ def dummy_infrastructure_parameters(
     profile = (
         None
         if time_slices is None
-        else pd.DataFrame(
-            [
-                (
-                    region,
-                    t.season,
-                    t.tod,
-                    (1.6 if t.hour % 24 >= 19 or t.hour % 24 < 7 else 0.4)
-                    * light_duty_utilisation,
-                )
-                for region in provinces
-                for t in time_slices
-            ],
-            columns=["region", "season", "tod", "factor"],
+        else charging_capacity_factors(
+            pd.DataFrame(
+                [
+                    (
+                        region,
+                        t.season,
+                        t.tod,
+                        4.0 if t.hour % 24 >= 19 or t.hour % 24 < 7 else 1.0,
+                    )
+                    for region in provinces
+                    for t in time_slices
+                ],
+                columns=["region", "season", "tod", "load"],
+            ),
+            light_duty_utilisation,
         )
     )
     return InfrastructureParameters(
@@ -363,30 +404,12 @@ def dummy_infrastructure_parameters(
             [(r, i, 31.536) for r in provinces for i in chargers],
             columns=["region", "infrastructure", "capacity_to_activity"],
         ),
-        capacity_factor=pd.DataFrame(
-            [
-                *(
-                    (r, light_duty, OperatorCode.E, light_duty_utilisation)
-                    if profile is None
-                    else (
-                        r,
-                        light_duty,
-                        OperatorCode.GE,
-                        light_duty_utilisation_floor * light_duty_utilisation,
-                    )
-                    for r in provinces
-                ),
-                *(
-                    (
-                        r,
-                        medium_heavy_duty,
-                        OperatorCode.E,
-                        medium_heavy_duty_utilisation,
-                    )
-                    for r in provinces
-                ),
-            ],
-            columns=["region", "infrastructure", "operator", "factor"],
+        capacity_factor=charger_capacity_factors(
+            provinces,
+            light_duty_utilisation,
+            light_duty_utilisation_floor,
+            medium_heavy_duty_utilisation,
+            with_profile=profile is not None,
         ),
         charging_profile=profile,
         investment_cost=pd.DataFrame(

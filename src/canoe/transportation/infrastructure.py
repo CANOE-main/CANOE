@@ -1,0 +1,98 @@
+"""
+EV chargers: how much they are used over the year and hour by hour.
+"""
+
+import pandas as pd
+from canoe_schema.v4_0 import OperatorCode
+
+from canoe.common import CANOEProvince
+
+from .technology_catalog import Infrastructure
+
+
+def charger_capacity_factors(
+    provinces: list[CANOEProvince],
+    light_duty_utilisation: float,
+    light_duty_utilisation_floor: float,
+    medium_heavy_duty_utilisation: float,
+    with_profile: bool,
+) -> pd.DataFrame:
+    """
+    Annual capacity factor limits of the chargers (options `[chargers]`): exactly
+    the medium/heavy-duty utilisation; for the light-duty chargers, exactly their
+    utilisation without a charging profile, and at least
+    `light_duty_utilisation_floor` of it with one. The profile caps every hour and
+    has the utilisation as its mean (see `charging_capacity_factors`), so an exact
+    annual value would force every hour to its cap.
+
+    Returns columns `region`, `infrastructure`, `operator` and `factor`, the
+    `capacity_factor` frame of `InfrastructureParameters`.
+
+    >>> factors = charger_capacity_factors([CANOEProvince.ONTARIO], 0.2, 0.98, 0.2, True)
+    >>> [(row.operator.value, round(row.factor, 3)) for row in factors.itertuples()]
+    [('ge', 0.196), ('e', 0.2)]
+    """
+    light_duty = (
+        (OperatorCode.GE, light_duty_utilisation_floor * light_duty_utilisation)
+        if with_profile
+        else (OperatorCode.E, light_duty_utilisation)
+    )
+    return pd.DataFrame(
+        [
+            *(
+                (region, Infrastructure.LightDutyChargers, *light_duty)
+                for region in provinces
+            ),
+            *(
+                (
+                    region,
+                    Infrastructure.MediumHeavyDutyChargers,
+                    OperatorCode.E,
+                    medium_heavy_duty_utilisation,
+                )
+                for region in provinces
+            ),
+        ],
+        columns=["region", "infrastructure", "operator", "factor"],
+    )
+
+
+def charging_capacity_factors(
+    load: pd.DataFrame, light_duty_utilisation: float
+) -> pd.DataFrame:
+    """
+    Hourly capacity factors of the light-duty chargers: the charging load of each
+    region scaled so its mean over the time slices is `light_duty_utilisation`. The
+    profile gives when vehicles charge, the utilisation how much of the year the
+    chargers deliver.
+
+    params:
+    - load: columns `region`, `season`, `tod` and `load` (any units, e.g. kW of a
+      simulated fleet), every time slice of the year
+
+    Returns columns `region`, `season`, `tod` and `factor`, the `charging_profile`
+    frame of `InfrastructureParameters`.
+
+    Raises
+    ------
+    ValueError
+        If a factor exceeds 1: the chargers can't deliver more than their capacity in
+        an hour, so the peak is too high for the utilisation.
+
+    >>> load = pd.DataFrame({
+    ...     "region": [CANOEProvince.ONTARIO] * 2, "season": ["D001"] * 2,
+    ...     "tod": ["H01", "H02"], "load": [3.0, 1.0],
+    ... })
+    >>> charging_capacity_factors(load, 0.2)["factor"].round(6).tolist()
+    [0.3, 0.1]
+    """
+    mean = load.groupby("region")["load"].transform("mean")
+    factors = load.assign(factor=load["load"] / mean * light_duty_utilisation)
+    above = factors.loc[factors["factor"] > 1]
+    if not above.empty:
+        raise ValueError(
+            "Charging profile above 1 (the peak hour exceeds the chargers' capacity) "
+            + f"with a utilisation of {light_duty_utilisation} in "
+            + ", ".join(sorted({r.short() for r in above["region"]}))
+        )
+    return factors[["region", "season", "tod", "factor"]].reset_index(drop=True)

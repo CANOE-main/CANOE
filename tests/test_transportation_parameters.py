@@ -1,0 +1,231 @@
+"""Transportation parameter functions driven by the configuration options."""
+
+import pandas as pd
+import pytest
+from canoe_schema.v4_0 import OperatorCode
+
+from canoe.common import CANOEProvince
+from canoe.common.projections import DemandProjectionPoint
+from canoe.transportation.costs import manufacturing_costs
+from canoe.transportation.demand import (
+    car_growth_by_period,
+    extend_beyond_observed,
+    historical_growth_rate,
+    project_demands,
+)
+from canoe.transportation.infrastructure import (
+    charger_capacity_factors,
+    charging_capacity_factors,
+)
+from canoe.transportation.stocks import without_negligible_capacity
+from canoe.transportation.survival import (
+    median_lifetime,
+    median_lifetimes,
+    survival_curves,
+    survival_with_tail,
+)
+from canoe.transportation.technology_catalog import (
+    Infrastructure,
+    Powertrain,
+    TransportClass,
+    TransportDemand,
+    VehicleTechnology,
+)
+
+ON, QC = CANOEProvince.ONTARIO, CANOEProvince.QUEBEC
+
+
+class TestHistoricalGrowth:
+    def test_only_the_last_10_years(self):
+        years = range(2000, 2024)
+        series = pd.Series(
+            [1.0 if y < 2013 else 1.05 ** (y - 2013) for y in years], index=years
+        )
+        series[2005] = 1000.0  # out of the history
+        assert historical_growth_rate(series) == pytest.approx(0.05)
+
+    def test_skips_changes_from_and_to_pandemic_years(self):
+        series = pd.Series(
+            {2018: 100.0, 2019: 110.0, 2020: 10.0, 2021: 500.0, 2022: 550.0}
+        )
+        assert historical_growth_rate(series) == pytest.approx(0.1)
+
+    def test_a_series_ending_at_zero_doesnt_grow(self):
+        assert historical_growth_rate(pd.Series({2022: 5.0, 2023: 0.0})) == 0.0
+
+    def test_no_change_outside_the_pandemic(self):
+        with pytest.raises(ValueError, match="No change between consecutive years"):
+            historical_growth_rate(pd.Series({2019: 5.0, 2020: 4.0, 2021: 6.0}))
+
+    def test_observed_up_to_the_last_year_is_unchanged(self):
+        series = pd.Series({2022: 1.0, 2023: 2.0})
+        assert extend_beyond_observed(series, 2023, extrapolate=True).equals(series)
+
+
+class TestProjectedDemands:
+    BASE = pd.DataFrame(
+        {
+            "region": [ON, ON, ON],
+            "demand": [
+                TransportDemand.Cars,
+                TransportDemand.PassengerLightTrucks,
+                TransportDemand.FreightRail,
+            ],
+            "value": [100.0, 50.0, 10.0],
+        }
+    )
+    GDP = pd.DataFrame(
+        {"region": [ON, ON], "period": [2025, 2030], "growth": [1.2, 1.4]}
+    )
+
+    def _values(self, demands: pd.DataFrame) -> dict:
+        return {
+            (row.demand, row.period): round(row.value, 6)
+            for row in demands.itertuples()
+        }
+
+    def test_extrapolated_cars_leave_the_rest_to_light_trucks(self):
+        cars = self.GDP.assign(growth=[1.3, 1.5])
+        values = self._values(project_demands(self.BASE, self.GDP, cars))
+        assert values[(TransportDemand.Cars, 2030)] == 150.0
+        # (100 + 50) × 1.4 − 150
+        assert values[(TransportDemand.PassengerLightTrucks, 2030)] == 60.0
+        assert values[(TransportDemand.FreightRail, 2030)] == 14.0
+
+    def test_cars_above_the_total(self):
+        cars = self.GDP.assign(growth=[1.3, 2.5])
+        with pytest.raises(ValueError, match="ON 2030"):
+            project_demands(self.BASE, self.GDP, cars)
+
+    def test_car_growth_read_at_the_period_start(self):
+        rates = pd.DataFrame({"region": [ON], "rate": [0.1]})
+        growth = car_growth_by_period(
+            rates, 2023, [2025, 2030], 5, DemandProjectionPoint.PeriodStart
+        )
+        assert growth["growth"].round(4).tolist() == [1.21, 1.9487]
+
+
+class TestSurvival:
+    CURVE = pd.Series([1.0, 0.5, 0.25])
+
+    def test_ends_the_year_after_reaching_the_threshold(self):
+        assert list(survival_with_tail(self.CURVE, 0.25, None).items()) == [
+            (0, 1.0),
+            (1, 0.5),
+            (2, 0.25),
+            (3, 0.0),
+        ]
+
+    def test_a_curve_ending_at_zero_is_kept(self):
+        curve = pd.Series([1.0, 0.5, 0.0])
+        assert survival_with_tail(curve, 0.005, None).equals(curve)
+
+    def test_max_age_cuts_the_source_curve(self):
+        assert survival_with_tail(self.CURVE, 0.1, 2).to_dict() == {
+            0: 1.0,
+            1: 0.5,
+            2: 0.0,
+        }
+
+    def test_a_flat_tail_needs_a_max_age(self):
+        flat = pd.Series([1.0, 0.6, 0.6])
+        with pytest.raises(ValueError, match="survival_curve_max_age"):
+            survival_with_tail(flat, 0.005, None)
+        assert survival_with_tail(flat, 0.005, 5).to_dict() == {
+            0: 1.0,
+            1: 0.6,
+            2: 0.6,
+            3: 0.6,
+            4: 0.6,
+            5: 0.0,
+        }
+
+    def test_ends_where_temoa_reads_zero(self):
+        steep = pd.Series([1.0, 0.01, 0.001])
+        tailed = survival_with_tail(steep, 1e-5, None)
+        assert tailed.to_dict() == {0: 1.0, 1: 0.01, 2: 0.001, 3: 0.0001, 4: 0.0}
+
+    @pytest.mark.parametrize(
+        ("curve", "message"),
+        [
+            (pd.Series([0.9, 0.5]), "start at 1"),
+            (pd.Series([1.0, 0.5], index=[0, 2]), "every year"),
+            (pd.Series([1.0, 0.4, 0.5]), "increases"),
+        ],
+    )
+    def test_invalid_source_curves(self, curve: pd.Series, message: str):
+        with pytest.raises(ValueError, match=message):
+            survival_with_tail(curve, 0.005, None)
+
+    def test_median_is_the_first_age_at_most_half(self):
+        assert median_lifetime(survival_with_tail(self.CURVE, 0.1, None)) == 1
+
+    def test_frames_only_for_the_classes_with_a_curve(self):
+        curves = {TransportClass.Cars: survival_with_tail(self.CURVE, 0.25, None)}
+        technologies = [
+            VehicleTechnology(TransportClass.Cars, Powertrain.Gasoline, True),
+            VehicleTechnology(TransportClass.Cars, Powertrain.Gasoline, False),
+            VehicleTechnology(TransportClass.Motorcycles, Powertrain.Gasoline, False),
+        ]
+        frame = survival_curves(curves, technologies, [ON], [2020], [2025, 2030])
+        assert set(frame["vintage"]) == {2020, 2025, 2030}
+        assert set(frame["transport_class"]) == {TransportClass.Cars}
+        assert len(frame) == 3 * 4
+        assert median_lifetimes(curves, [ON, QC])["lifetime"].tolist() == [1.0, 1.0]
+
+
+class TestCosts:
+    def test_no_rpe_for_motorcycles(self):
+        retail = pd.DataFrame(
+            {"transport_class": [TransportClass.Motorcycles], "cost": [10.0]}
+        )
+        with pytest.raises(ValueError, match="for motorcycles"):
+            manufacturing_costs(retail, 1.5, 1.2)
+
+    def test_other_columns_kept(self):
+        retail = pd.DataFrame(
+            {
+                "region": [ON],
+                "transport_class": [TransportClass.SchoolBuses],
+                "cost": [120.0],
+            }
+        )
+        costs = manufacturing_costs(retail, 1.5, 1.2)
+        assert costs.to_dict("records") == [
+            {
+                "region": ON,
+                "transport_class": TransportClass.SchoolBuses,
+                "cost": 100.0,
+            }
+        ]
+
+
+class TestChargers:
+    def test_exact_utilisation_without_a_profile(self):
+        factors = charger_capacity_factors([ON], 0.25, 0.98, 0.3, with_profile=False)
+        assert [
+            (row.infrastructure, row.operator, row.factor)
+            for row in factors.itertuples()
+        ] == [
+            (Infrastructure.LightDutyChargers, OperatorCode.E, 0.25),
+            (Infrastructure.MediumHeavyDutyChargers, OperatorCode.E, 0.3),
+        ]
+
+    def test_profile_peak_above_capacity(self):
+        load = pd.DataFrame(
+            {
+                "region": [ON, ON],
+                "season": ["D001", "D001"],
+                "tod": ["H01", "H02"],
+                "load": [9.0, 1.0],
+            }
+        )
+        # mean 5: the peak is 9 / 5 × 0.6 = 1.08
+        with pytest.raises(ValueError, match="above 1"):
+            charging_capacity_factors(load, 0.6)
+
+    def test_negligible_stock_left_out(self):
+        capacity = pd.DataFrame({"capacity": [0.001, 0.0009]})
+        assert without_negligible_capacity(capacity, 0.001)["capacity"].tolist() == [
+            0.001
+        ]

@@ -1,19 +1,27 @@
 # pyright: reportImportCycles=false
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import pandas as pd
 from canoe_schema.v4_0 import DataSet
 from loguru import logger
 
 from canoe.common import CANOEModuleOutput, CANOESector, atomic_transaction
 from canoe.common.naming import DatasetIdentifier
+from canoe.common.projections import growth_by_period
 from canoe.common.time_slices import TimeSlice
 
+from .demand import car_growth_by_period, project_demands
 from .dummy_parameters import (
-    dummy_demands,
+    dummy_base_demands,
+    dummy_car_growth_rates,
+    dummy_fixed_lifetimes,
+    dummy_gdp_series,
     dummy_infrastructure_parameters,
     dummy_notes,
     dummy_range_shares,
+    dummy_source_survival,
     dummy_vehicle_parameters,
 )
 from .entities import (
@@ -24,7 +32,10 @@ from .entities import (
     build_range_group,
     build_vehicle_technologies,
 )
+from .stocks import without_negligible_capacity
+from .survival import median_lifetimes, survival_curves, survival_with_tail
 from .technology_catalog import (
+    TransportClass,
     TransportDemand,
     infrastructure_technologies,
     range_groups,
@@ -85,18 +96,74 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
 
         # Compute parameters
         # ------------------
-        # TODO (step 4): demands, lifetimes, existing stock, utilisation,
-        # efficiencies and PHEV splits, costs, chargers, range shares, embodied
-        # emissions. Until then, dummy parameters (D7).
-        demands = dummy_demands(cfg.provinces, cfg.future_periods)
+        # TODO (step 4): base demands, existing stock, utilisation, efficiencies
+        # and PHEV splits, costs, chargers, range shares, embodied emissions from
+        # the sources. Until then, dummy inputs (D7) through the functions the
+        # options drive.
+        base_year = cfg.source_years.ceud
+        gdp_growth = growth_by_period(
+            dummy_gdp_series(),
+            cfg.provinces,
+            base_year,
+            cfg.future_periods,
+            cfg.period_step,
+            cfg.demand_projection_point,
+        )
+        demands = project_demands(
+            dummy_base_demands(cfg.provinces),
+            gdp_growth,
+            car_growth_by_period(
+                dummy_car_growth_rates(cfg.provinces),
+                base_year,
+                cfg.future_periods,
+                cfg.period_step,
+                cfg.demand_projection_point,
+            )
+            if cfg.car_demand == "extrapolated"
+            else None,
+        )
+
+        # Classes with a survival curve: the median as lifetime (for the vintages
+        # without a curve, or every vintage if curves are off)
+        curves = {
+            transport_class: survival_with_tail(
+                dummy_source_survival(),
+                cfg.lifetimes.tail_survival_threshold,
+                cfg.lifetimes.survival_curve_max_age,
+            )
+            for transport_class in TransportClass
+            if transport_class.has_survival_curve()
+        }
+        lifetime = pd.concat(
+            [
+                median_lifetimes(curves, cfg.provinces),
+                dummy_fixed_lifetimes(cfg.provinces),
+            ]
+        )
+        survival_curve = survival_curves(
+            curves if cfg.lifetimes.survival_curves else {},
+            vehicles,
+            cfg.provinces,
+            cfg.existing_periods,
+            cfg.future_periods,
+        )
+        rpe = cfg.retail_price_equivalent
         vehicle_parameters = dummy_vehicle_parameters(
             vehicles,
             demands,
             cfg.provinces,
             cfg.existing_periods,
             cfg.future_periods,
+            lifetime,
+            survival_curve,
+            (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
             embodied_emissions=cfg.embodied_emissions is not None,
-            survival_curves=cfg.lifetimes.survival_curves,
+        )
+        vehicle_parameters = replace(
+            vehicle_parameters,
+            existing_capacity=without_negligible_capacity(
+                vehicle_parameters.existing_capacity, cfg.existing_capacity_tolerance
+            ),
         )
         range_shares = dummy_range_shares(vehicles, cfg.provinces, cfg.future_periods)
         infrastructure_parameters = dummy_infrastructure_parameters(
@@ -108,6 +175,13 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             cfg.chargers.light_duty_utilisation,
             cfg.chargers.light_duty_utilisation_floor,
             cfg.chargers.medium_heavy_duty_utilisation,
+        )
+        infrastructure_parameters = replace(
+            infrastructure_parameters,
+            existing_capacity=without_negligible_capacity(
+                infrastructure_parameters.existing_capacity,
+                cfg.existing_capacity_tolerance,
+            ),
         )
 
         # Build TEMOA Objects

@@ -113,8 +113,8 @@ class ChargersConfig(BaseModel):
     """Medium- and heavy-duty electric vehicles per charger port, for the existing
     chargers."""
 
-    charging_profile: ChargingProfile | None = "nhts"
-    """Hourly profile of the light-duty chargers; None writes none (they are then
+    charging_profile: ChargingProfile | None = None
+    """Hourly profile of the light-duty chargers; none if absent (they are then
     limited only by their annual utilisation)."""
 
     light_duty_utilisation: float = Field(default=0.2, gt=0, le=1)

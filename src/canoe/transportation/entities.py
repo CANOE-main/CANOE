@@ -145,7 +145,8 @@ class VehicleParameters:
         at age 0 and ending at 0 (see `TechnologyEntity.with_survival_curve`). The
         vintages with a curve retire along it instead of at the lifetime; existing
         vintages too, so their existing capacity is then the capacity installed, not
-        the one surviving. A technology without rows has no curve.
+        the one surviving. A technology without rows has no curve; rows of
+        (region, vintage)s without an efficiency are ignored.
     efficiency_notes, existing_capacity_notes, lifetime_notes,
     capacity_to_activity_notes, capacity_factor_notes, input_split_notes,
     investment_cost_notes, variable_cost_notes, embodied_emission_notes,
@@ -288,9 +289,10 @@ def build_vehicle_technology(
         rows_of_technology(parameters.embodied_emission, technology, vintages),
         regions,
     )
-    survival_curve = rows_in_regions(
-        rows_of_technology(parameters.survival_curve, technology, vintages), regions
-    )
+    # Only the vintages the technology has (Temoa rejects the others)
+    survival_curve = rows_of_technology(
+        parameters.survival_curve, technology, vintages
+    ).merge(efficiency[["region", "vintage"]].drop_duplicates())
     fuels = technology.powertrain.fuels()
     # Several inputs need a split, or the model would choose the mix
     several_fuels = len(fuels) > 1
