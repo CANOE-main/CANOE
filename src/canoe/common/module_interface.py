@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Any
 
 from .emissions import CANOEEmission
 from .fuels import CANOEFuel
@@ -48,6 +49,47 @@ class CANOEModuleOutput:
     ) -> None:
         self.fuel_imports = fuel_imports
         self.emissions = emissions or []
+
+    def to_json_dict(self) -> dict[str, Any]:
+        """
+        The output as plain JSON values (enum values and lists), for the build
+        cache to store next to its database snapshot. `from_json_dict` reads it back.
+        """
+        return {
+            "fuel_imports": [
+                {
+                    "sector": fuel_import.sector.value,
+                    "fuel": fuel_import.fuel.value,
+                    "provinces": [p.value for p in fuel_import.provinces],
+                }
+                for fuel_import in self.fuel_imports
+            ],
+            "emissions": [
+                {"sector": e.sector.value, "emission": e.emission.value}
+                for e in self.emissions
+            ],
+        }
+
+    @classmethod
+    def from_json_dict(cls, data: dict[str, Any]) -> "CANOEModuleOutput":
+        """The output `to_json_dict` wrote."""
+        return cls(
+            fuel_imports=[
+                CANOEFuelImport(
+                    sector=CANOESector(item["sector"]),
+                    fuel=CANOEFuel(item["fuel"]),
+                    provinces=tuple(CANOEProvince(p) for p in item["provinces"]),
+                )
+                for item in data["fuel_imports"]
+            ],
+            emissions=[
+                CANOEEmissionDeclaration(
+                    sector=CANOESector(item["sector"]),
+                    emission=CANOEEmission(item["emission"]),
+                )
+                for item in data["emissions"]
+            ],
+        )
 
 
 class CANOEModule(ABC):

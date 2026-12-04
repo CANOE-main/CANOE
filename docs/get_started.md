@@ -355,6 +355,10 @@ runs a configuration directly:
 | `uv run canoe cache install [FOLDER]` | Download the data cache into a folder |
 | `uv run canoe cache status [FOLDER]` | Show the snapshots a cache folder holds |
 
+`run` and `compile` take `--no-build-cache` and `--rebuild-from STAGE`, for the
+optional [build cache](reference/pipeline.md#build-cache) that skips the stages of the
+compiler whose configuration did not change.
+
 `uv run canoe --help` and `uv run canoe <command> --help` describe every option.
 
 ## Solvers
