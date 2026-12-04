@@ -205,3 +205,58 @@ def test_invalid_setting_is_reported(tmp_path: Path):
     assert result.exit_code == 1
     assert "Invalid configuration" in result.output
     assert "temoa_config" in result.output
+
+
+def _pipeline_with_build_cache(folder: Path) -> Path:
+    pipeline = _pipeline_with_cache(folder)
+    pipeline.write_text(
+        pipeline.read_text()
+        + '\n[compiler.base.build_cache]\nsnapshot_after = ["base"]\n'
+    )
+    return pipeline
+
+
+def _compiled_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *args: str):
+    """The build cache config `canoe compile` hands the compiler, given `args`."""
+    compiled: list[CANOECompilerConfig] = []
+    monkeypatch.setattr(cli, "run_compiler", compiled.append)
+    monkeypatch.setattr(cli, "_missing_cache", lambda _: None)
+    result = _invoke("compile", str(_pipeline_with_build_cache(tmp_path)), *args)
+    assert result.exit_code == 0, result.output
+    return compiled[0].base.build_cache
+
+
+def test_compile_keeps_the_build_cache_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cache = _compiled_cache(tmp_path, monkeypatch)
+    assert cache is not None
+    assert cache.rebuild_from is None
+
+
+def test_no_build_cache_option_drops_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    assert _compiled_cache(tmp_path, monkeypatch, "--no-build-cache") is None
+
+
+def test_rebuild_from_option_sets_the_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cache = _compiled_cache(tmp_path, monkeypatch, "--rebuild-from", "base")
+    assert cache is not None
+    assert cache.rebuild_from == "base"
+
+
+def test_rebuild_from_an_unknown_stage_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(cli, "_missing_cache", lambda _: None)
+    result = _invoke(
+        "compile",
+        str(_pipeline_with_build_cache(tmp_path)),
+        "--rebuild-from",
+        "fuel",
+    )
+    assert result.exit_code == 1
+    assert "the stages are ['base']" in result.output

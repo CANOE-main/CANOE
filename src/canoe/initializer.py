@@ -26,6 +26,7 @@ from canoe_schema.v4_0.models import (
 from loguru import logger
 from pydantic import ConfigDict, Field, field_validator
 
+from .build_cache import BuildCacheConfig
 from .common import CANOEProvince, GoldConnectorConfig
 from .common.config_paths import ConfigPath
 from .common.periods import ProjectionPoint
@@ -81,6 +82,10 @@ class CANOEBaseConfig(RejectsDeprecatedProjectionFields):
 
     data_cache_config: GoldConnectorConfig
     """Location and date of the data lake cache."""
+
+    build_cache: BuildCacheConfig | None = None
+    """Snapshots of the database partway through the compiler, to skip the stages
+    that did not change (see `canoe.build_cache`). None builds everything."""
 
     gdp: GDPSource = Field(default_factory=CERGDPSource)
     """Source of the projected GDP that grows the sector demands: `{ source = "cer",
