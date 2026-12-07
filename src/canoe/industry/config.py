@@ -122,7 +122,7 @@ class CANOEIndustryConfig(
     ...         "future_periods": [2025, 2030],
     ...         "period_step": 5,
     ...         "provinces": ["ON", "PEI"],
-    ...         "gdp": {"source": "cer", "scenario": "Global Net-zero"},
+    ...         "gdp": {"source": "cer", "scenario": "Canada Net-zero"},
     ...         "demand_projection_point": "period_end",
     ...         "ceud_data_year": 2022,
     ...         "fuels": ["ELC", "NG", "DSL"],

@@ -16,7 +16,7 @@ CONFIGURATION = Path(__file__).parents[1] / "configuration"
 
 def _write_scenario(
     root: Path,
-    base_gdp: str = '{ source = "cer", scenario = "Global Net-zero" }',
+    base_gdp: str = '{ source = "cer", scenario = "Canada Net-zero" }',
     commercial_gdp: str | None = None,
 ) -> Path:
     """

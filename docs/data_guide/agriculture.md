@@ -11,7 +11,7 @@ For in-depth details about the agriculture sector: [Detailed Agriculture](https:
 - **Statistics Canada (Table 25-10-0029-01)**: Provides regional shares used to distribute the Atlantic aggregate values into individual provinces (PEI, NB, NS, NLLAB).
 
 ### Auxiliary Data
-- **CER Energy Futures (Macro Indicators)**: GDP series for the Global Net-zero scenario, used as scaling factors to project future demands based on economic growth.
+- **CER Energy Futures (Macro Indicators)**: GDP series for the Canada Net-zero scenario, used as scaling factors to project future demands based on economic growth.
 
 ---
 

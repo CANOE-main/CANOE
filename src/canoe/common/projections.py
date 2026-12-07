@@ -41,13 +41,12 @@ from .provinces import CANOEProvince
 
 class CERScenario(StrEnum):
     """
-    Scenario of the CER Canada's Energy Future 2023 macro indicators.
+    Scenario of the CER Canada's Energy Future 2026 macro indicators (`cer_macro`).
 
-    Values are the scenario names as they appear in the CER data.
+    Values are the scenario names as they appear in the CER data. (The CEF module
+    reads the 2023 edition, whose scenarios differ; it has its own, see
+    `canoe.cef.loaders.CEFScenario`.)
     """
-
-    GlobalNetZero = "Global Net-zero"
-    """Canada and the rest of the world reach net-zero emissions by 2050."""
 
     CanadaNetZero = "Canada Net-zero"
     """Canada reaches net-zero emissions by 2050; the rest of the world acts less."""
@@ -55,22 +54,11 @@ class CERScenario(StrEnum):
     CurrentMeasures = "Current Measures"
     """Only climate policies in place today, no further action."""
 
-    def get_dataset_code_description(self) -> str:
-        """
-        Code of the scenario in the data set codes of modules built on its data (e.g.
-        CM in TRPCMON003), so databases of several scenarios can be told apart.
+    HigherScenario = "Higher Scenario"
+    """Higher economic growth."""
 
-        Examples
-        --------
-        >>> CERScenario.CanadaNetZero.get_dataset_code_description()
-        'CZ'
-        """
-        CODES: dict[CERScenario, str] = {
-            CERScenario.GlobalNetZero: "GZ",
-            CERScenario.CanadaNetZero: "CZ",
-            CERScenario.CurrentMeasures: "CM",
-        }
-        return CODES[self]
+    LowerScenario = "Lower Scenario"
+    """Lower economic growth."""
 
 
 class DemandProjectionPoint(StrEnum):
@@ -97,14 +85,14 @@ class DemandProjectionPoint(StrEnum):
 
 
 class CERGDPSource(BaseModel):
-    """Real GDP of Canada, CER Canada's Energy Future 2023 macro indicators
+    """Real GDP of Canada, CER Canada's Energy Future 2026 macro indicators
     (national)."""
 
     model_config = ConfigDict(  # pyright: ignore[reportUnannotatedClassAttribute]
         extra="forbid", frozen=True, use_attribute_docstrings=True
     )
     source: Literal["cer"] = "cer"
-    scenario: CERScenario = CERScenario.GlobalNetZero
+    scenario: CERScenario = CERScenario.CanadaNetZero
     """CER scenario."""
 
 
@@ -173,7 +161,7 @@ def get_gdp_table(source: GDPSource, cache_config: GoldConnectorConfig) -> pd.Da
     match source:
         case CERGDPSource(scenario=scenario):
             gdp = get_cer_gdp(cache_config, scenario.value)
-            description = f"CER Canada's Energy Future 2023, real GDP of Canada ({scenario.value})"
+            description = f"CER Canada's Energy Future 2026, real GDP of Canada ({scenario.value})"
             table = _series_table(
                 [
                     {

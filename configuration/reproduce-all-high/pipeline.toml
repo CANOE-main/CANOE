@@ -46,7 +46,7 @@ future_periods = [2025, 2030, 2035, 2040, 2045]
 period_step = 5
 provinces = ["AB", "ON", "BC", "MB", "SK", "QC", "PEI", "NS", "NB", "NLLAB"]
 global_discount_rate = 0.03
-gdp = { source = "cer", scenario = "Global Net-zero" }
+gdp = { source = "cer", scenario = "Canada Net-zero" }
 population = { source = "statcan" }
 # Commercial, industry and residential demands match the reference at period_end;
 # agriculture overrides it (see agriculture.toml)

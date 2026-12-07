@@ -101,6 +101,21 @@ def get_statcan_atlantic_fractions_table(
         / Path(f"statcan_25100029_{data_cache_config.cache_date}.parquet")
     )
 
+    # StatCan renamed the electricity row between editions of the table (the first
+    # label is the one of the 2026-08 cache, the second the one of 2026-12)
+    fuel_names = {
+        "Primary electricity, hydro and nuclear": "electricity",
+        "Primary electricity, hydro, nuclear, and other renewables": "electricity",
+        "Total refined petroleum products": "oil",
+        "Natural gas": "natural gas",
+    }
+    provinces = [
+        "Newfoundland and Labrador",
+        "Prince Edward Island",
+        "Nova Scotia",
+        "New Brunswick",
+    ]
+
     df = pd.read_parquet(file_path)
     df = df.loc[
         (df["REF_DATE"] == year)
@@ -108,31 +123,32 @@ def get_statcan_atlantic_fractions_table(
             df["Supply and demand characteristics"]
             == "Commercial and other institutional"
         )
-        & df["GEO"].isin(
-            [
-                "Newfoundland and Labrador",
-                "Prince Edward Island",
-                "Nova Scotia",
-                "New Brunswick",
-            ]
-        )
-        & df["Fuel type"].isin(
-            [
-                "Primary electricity, hydro and nuclear",
-                "Total refined petroleum products",
-                "Natural gas",
-            ]
-        )
-    ].fillna({"VALUE": 0})
-
+        & df["GEO"].isin(provinces)
+        & df["Fuel type"].isin(list(fuel_names))
+    ].copy()
     df["region"] = df["GEO"].str.lower()
-    df["fuel"] = df["Fuel type"].map(
-        {
-            "Primary electricity, hydro and nuclear": "electricity",
-            "Total refined petroleum products": "oil",
-            "Natural gas": "natural gas",
-        }
-    )
+    df["fuel"] = df["Fuel type"].map(fuel_names)
+
+    # A fuel missing from the table (e.g. renamed again) would silently get a zero
+    # share. Natural gas has no rows in the provinces without a gas network (NL, PEI),
+    # so it only has to appear somewhere; electricity and oil in every province.
+    missing = {
+        province.lower(): sorted(
+            {"electricity", "oil"}
+            - set(df.loc[df["region"] == province.lower(), "fuel"])
+        )
+        for province in provinces
+    }
+    missing = {region: fuels for region, fuels in missing.items() if fuels}
+    if "natural gas" not in set(df["fuel"]):
+        missing["all provinces"] = ["natural gas"]
+    if missing:
+        raise ValueError(
+            f"StatCan 25-10-0029-01 {year}: fuels with no rows for the commercial "
+            + f"sector of the Atlantic provinces: {missing}; fuel types in the "
+            + f"table: {sorted(df['Fuel type'].unique())}"
+        )
+    df = df.fillna({"VALUE": 0})
     df_fuel = df.groupby(["fuel"])["VALUE"].sum()
 
     for idx, row in df.iterrows():

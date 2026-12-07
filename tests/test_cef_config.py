@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from canoe.cef.config import CANOECEFConfig
 from canoe.cef.energy_mix import SmallShareStrategy
 from canoe.common import CANOESector
-from canoe.common.projections import CERScenario, DemandProjectionPoint
+from canoe.common.projections import DemandProjectionPoint
 from canoe.initializer import CANOEBaseConfig
 from canoe.pipeline import CANOECompilerConfig
 from canoe.sector_config import resolve_sector_config
@@ -42,7 +42,7 @@ class TestDefaultConfig:
     def test_defaults(self, base: CANOEBaseConfig):
         config = _config(base)
         assert config.sector == CANOESector.Transportation
-        assert config.scenario == CERScenario.CurrentMeasures
+        assert config.scenario == "Current Measures"
         assert config.small_share_threshold == 0.02
         assert config.small_share_strategy == SmallShareStrategy.ZeroSmallShares
         assert config.input_split_operator == OperatorCode.LE

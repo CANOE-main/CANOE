@@ -35,7 +35,7 @@ class TestDefaultConfig:
         assert isinstance(config, CANOEAgricultureConfig)
         assert config.data_version == base.data_version
         assert config.provinces == base.provinces
-        assert config.gdp == CERGDPSource(scenario=CERScenario.GlobalNetZero)
+        assert config.gdp == CERGDPSource(scenario=CERScenario.CanadaNetZero)
         assert config.demand_projection_point == DemandProjectionPoint.PeriodEnd
 
     def test_defaults_reproduce_previous_module(self, base: CANOEBaseConfig):
