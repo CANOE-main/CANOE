@@ -8,14 +8,22 @@ from canoe.common import CANOEProvince
 from canoe.common.projections import DemandProjectionPoint
 from canoe.transportation.costs import manufacturing_costs
 from canoe.transportation.demand import (
+    base_year_demands,
     car_growth_by_period,
+    car_growth_rates,
     extend_beyond_observed,
     historical_growth_rate,
+    offroad_activity,
     project_demands,
 )
 from canoe.transportation.infrastructure import (
     charger_capacity_factors,
     charging_capacity_factors,
+)
+from canoe.transportation.loaders import (
+    ceud_offroad_energy,
+    ceud_offroad_intensity,
+    ceud_road_activity,
 )
 from canoe.transportation.stocks import without_negligible_capacity
 from canoe.transportation.survival import (
@@ -103,6 +111,166 @@ class TestProjectedDemands:
             rates, 2023, [2025, 2030], 5, DemandProjectionPoint.PeriodStart
         )
         assert growth["growth"].round(4).tolist() == [1.21, 1.9487]
+
+
+def _ceud(rows: list[tuple[str, int, str, str, str, float, str]]) -> pd.DataFrame:
+    """CEUD rows as cached: region code, table, series group, raw series, series
+    name, value (2023) and unit."""
+    return pd.DataFrame(
+        [
+            {
+                "region_code": region,
+                "is_aggregate": region in ("ATL", "CAN"),
+                "table_id": table,
+                "series_group": group,
+                "raw_series": raw,
+                "series_name": name,
+                "year": 2023,
+                "value": value,
+                "unit": unit,
+            }
+            for region, table, group, raw, name, value, unit in rows
+        ]
+    )
+
+
+def _road_rows(region: str) -> list[tuple[str, int, str, str, str, float, str]]:
+    groups = [
+        (20, "Cars", "Passenger"),
+        (28, "School Buses", "Passenger"),
+        (29, "Urban Transit", "Passenger"),
+        (30, "Inter-City Buses", "Passenger"),
+        (32, "Motorcycle", "Passenger"),
+        (34, "Passenger Light Trucks", "Passenger"),
+        (35, "Freight Light Trucks", "Tonne"),
+        (36, "Medium Trucks", "Tonne"),
+        (36, "Heavy Trucks", "Tonne"),
+    ]
+    return [
+        (
+            region,
+            table,
+            group,
+            f"{group}|Activity|{unit}-kilometres (millions)",
+            f"Activity|{unit}-kilometres (millions)",
+            1000.0 * (i + 1),
+            "millions",
+        )
+        for i, (table, group, unit) in enumerate(groups)
+    ]
+
+
+def _energy_rows(region: str) -> list[tuple[str, int, str, str, str, float, str]]:
+    totals = [
+        (14, "Passenger Air Transportation Energy Use (PJ)"),
+        (15, "Freight Air Transportation Energy Use (PJ)"),
+        (17, "Passenger Rail Transportation Energy Use1 (PJ)"),
+        (18, "Freight Rail Transportation Energy Use1 (PJ)"),
+        (19, "Marine1 Transportation Energy Use (PJ)"),
+    ]
+    by_mode = "Energy Use by Transportation Mode (PJ)"
+    return [
+        *((region, t, name, name, name, 10.0, "PJ") for t, name in totals),
+        # Off-road twice in table 7: in the total block and by mode
+        (
+            region,
+            7,
+            "Total Energy Use (PJ)",
+            "Total Energy Use (PJ)|Off-Road1",
+            "Off-Road1",
+            5.0,
+            "PJ",
+        ),
+        (region, 7, by_mode, f"{by_mode}|Off-Road1", "Off-Road1", 5.0, "PJ"),
+    ]
+
+
+def _intensity_rows() -> list[tuple[str, int, str, str, str, float, str]]:
+    return [
+        ("CAN", t, "x", "x", "Energy Intensity (MJ/Pkm)", 2.0, "MJ/Pkm")
+        for t in (20, 21, 26, 27, 28)
+    ]
+
+
+class TestCEUDLoaders:
+    def test_road_activity_in_billions_per_province(self):
+        activity = ceud_road_activity(_ceud(_road_rows("ON") + _road_rows("ATL")))
+        assert set(activity["region"]) == {ON}
+        trucks = activity.loc[activity["demand"] == TransportDemand.HeavyTrucks]
+        assert trucks["value"].tolist() == [9.0]
+
+    def test_road_activity_missing_table(self):
+        with pytest.raises(ValueError, match="no activity row"):
+            ceud_road_activity(_ceud(_road_rows("ON")[1:]))
+
+    def test_offroad_energy_reads_the_mode_row_of_table_7(self):
+        energy = ceud_offroad_energy(_ceud(_energy_rows("ON")))
+        assert len(energy) == 6
+        assert energy.loc[
+            energy["demand"] == TransportDemand.OffRoad, "value"
+        ].tolist() == [5.0]
+
+    def test_national_intensity_only(self):
+        rows = _intensity_rows() + [
+            ("ON", 20, "Cars", "x", "Energy Intensity (MJ/Pkm)", 9.0, "MJ/Pkm")
+        ]
+        intensity = ceud_offroad_intensity(_ceud(rows))
+        assert set(intensity["value"]) == {2.0}
+        assert set(intensity["demand"]) == {
+            TransportDemand.PassengerAir,
+            TransportDemand.FreightAir,
+            TransportDemand.PassengerRail,
+            TransportDemand.FreightRail,
+            TransportDemand.FreightMarine,
+        }
+
+
+class TestBaseYearDemands:
+    def _activity(self) -> pd.DataFrame:
+        ceud = _ceud(_road_rows("ON") + _energy_rows("ON") + _intensity_rows())
+        return pd.concat(
+            [
+                ceud_road_activity(ceud),
+                offroad_activity(
+                    ceud_offroad_energy(ceud), ceud_offroad_intensity(ceud)
+                ),
+            ]
+        )
+
+    def test_every_demand_of_the_base_year(self):
+        base = base_year_demands(self._activity(), 2023, [ON], extrapolate=False)
+        assert set(base["demand"]) == set(TransportDemand)
+        # 10 PJ over 2 MJ/pkm: 5 billion pkm; off-road energy stays in PJ
+        values = dict(zip(base["demand"], base["value"]))
+        assert values[TransportDemand.PassengerAir] == 5.0
+        assert values[TransportDemand.OffRoad] == 5.0
+
+    def test_province_without_data(self):
+        with pytest.raises(ValueError, match="No activity for QC Cars"):
+            base_year_demands(self._activity(), 2023, [ON, QC], extrapolate=False)
+
+    def test_twice_the_same_year(self):
+        activity = self._activity()
+        with pytest.raises(ValueError, match="given twice"):
+            base_year_demands(
+                pd.concat([activity, activity.iloc[:1]]), 2023, [ON], extrapolate=False
+            )
+
+    def test_mode_without_national_intensity(self):
+        ceud = _ceud(_energy_rows("ON") + _intensity_rows())
+        intensity = ceud_offroad_intensity(ceud)
+        intensity = intensity.loc[intensity["demand"] != TransportDemand.FreightRail]
+        with pytest.raises(ValueError, match="FreightRail 2023"):
+            offroad_activity(ceud_offroad_energy(ceud), intensity)
+
+    def test_car_growth_rates_per_province(self):
+        years = range(2013, 2024)
+        activity = pd.DataFrame(
+            [(ON, TransportDemand.Cars, y, 100 * 1.02 ** (y - 2013)) for y in years],
+            columns=["region", "demand", "year", "value"],
+        )
+        rates = car_growth_rates(activity, [ON])
+        assert rates["rate"].round(6).tolist() == [0.02]
 
 
 class TestSurvival:

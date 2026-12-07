@@ -9,15 +9,18 @@ from loguru import logger
 
 from canoe.common import CANOEModuleOutput, CANOESector, atomic_transaction
 from canoe.common.naming import DatasetIdentifier
-from canoe.common.projections import growth_by_period
+from canoe.common.projections import get_gdp_table, growth_by_period, growth_notes
 from canoe.common.time_slices import TimeSlice
 
-from .demand import car_growth_by_period, project_demands
+from .demand import (
+    base_year_demands,
+    car_growth_by_period,
+    car_growth_rates,
+    offroad_activity,
+    project_demands,
+)
 from .dummy_parameters import (
-    dummy_base_demands,
-    dummy_car_growth_rates,
     dummy_fixed_lifetimes,
-    dummy_gdp_series,
     dummy_infrastructure_parameters,
     dummy_notes,
     dummy_range_shares,
@@ -31,6 +34,12 @@ from .entities import (
     build_offroad_energy,
     build_range_group,
     build_vehicle_technologies,
+)
+from .loaders import (
+    ceud_offroad_energy,
+    ceud_offroad_intensity,
+    ceud_road_activity,
+    read_ceud_transportation,
 )
 from .stocks import without_negligible_capacity
 from .survival import median_lifetimes, survival_curves, survival_with_tail
@@ -56,16 +65,16 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
     year (air, rail, marine), GW (chargers) and PJ/y (H2 stations); costs in M$ of the
     model currency year.
 
-    TEMPORARY (D7): every parameter is a dummy placeholder (see `dummy_parameters`),
-    to inspect the structure of the goal models until the real parameters (step 4)
-    replace them.
+    TEMPORARY (D7): the demands come from the data; every other parameter is still a
+    dummy placeholder (see `dummy_parameters`) until its parameter card (step 4)
+    replaces it.
     """
     logger.info(
         f"Running TRANSPORTATION (high-resolution) sector on {cfg.database_file}...\n"
     )
     logger.warning(
-        "Transportation writes DUMMY parameters (migration step 3, D7): the "
-        + "structure is the goal model's, the values are placeholders"
+        "Transportation writes DUMMY parameters except the demands (migration step 4, "
+        + "D7): the structure is the goal model's, the values are placeholders"
     )
 
     sector_data_id: DatasetIdentifier = DatasetIdentifier(
@@ -90,38 +99,60 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
 
         # Load and pre-process data sources
         # ----------------------------------
-        # TODO (step 5): NRCan CEUD transportation, NREL Transportation ATB, NRCan
-        # ratings, MTO vehicle population, StatCan, iZEV, survival sources, OMEGA,
-        # GREET, BEAN, charging profiles, manual tables, CER GDP
+        # TODO (step 4, card by card): NREL Transportation ATB, NRCan ratings, MTO
+        # vehicle population, StatCan, iZEV, survival sources, OMEGA, GREET, BEAN,
+        # charging profiles, AFDC, manual tables
+        ceud = read_ceud_transportation(cfg.data_cache_config)
+        road_activity = ceud_road_activity(ceud)
+        activity = pd.concat(
+            [
+                road_activity,
+                offroad_activity(
+                    ceud_offroad_energy(ceud), ceud_offroad_intensity(ceud)
+                ),
+            ]
+        )
+        gdp_table = get_gdp_table(cfg.gdp, cfg.data_cache_config)
 
         # Compute parameters
         # ------------------
-        # TODO (step 4): base demands, existing stock, utilisation, efficiencies
-        # and PHEV splits, costs, chargers, range shares, embodied emissions from
-        # the sources. Until then, dummy inputs (D7) through the functions the
-        # options drive.
+        # Demands: base-year activity (CEUD) times the GDP growth; cars optionally
+        # at their own historical growth
         base_year = cfg.source_years.ceud
         gdp_growth = growth_by_period(
-            dummy_gdp_series(),
+            gdp_table,
             cfg.provinces,
             base_year,
             cfg.future_periods,
             cfg.period_step,
             cfg.demand_projection_point,
         )
-        demands = project_demands(
-            dummy_base_demands(cfg.provinces),
-            gdp_growth,
+        car_growth = (
             car_growth_by_period(
-                dummy_car_growth_rates(cfg.provinces),
+                car_growth_rates(road_activity, cfg.provinces),
                 base_year,
                 cfg.future_periods,
                 cfg.period_step,
                 cfg.demand_projection_point,
             )
             if cfg.car_demand == "extrapolated"
-            else None,
+            else None
         )
+        demands = project_demands(
+            base_year_demands(
+                activity,
+                base_year,
+                cfg.provinces,
+                extrapolate=cfg.beyond_observed_years == "extrapolated",
+            ),
+            gdp_growth,
+            car_growth,
+        )
+
+        # TODO (step 4): lifetimes, existing stock, utilisation, efficiencies and
+        # PHEV splits, costs, chargers, range shares, embodied emissions from the
+        # sources. Until then, dummy inputs (D7) through the functions the options
+        # drive.
 
         # Classes with a survival curve: the median as lifetime (for the vintages
         # without a curve, or every vintage if curves are off)
@@ -196,13 +227,24 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         )
         db_conn.executemany(sql, params)
 
+        demand_notes = (
+            f"NRCan CEUD {base_year} activity (air, rail and marine: provincial energy "
+            + "use over the national energy intensity) indexed to projected GDP growth "
+            + f"({growth_notes(gdp_growth)})"
+            + (
+                "; cars at their 10-year historical growth, passenger light trucks the "
+                + "rest of the GDP-indexed total of both"
+                if car_growth is not None
+                else ""
+            )
+        )
         demand_entities = [
             build_demand(
                 demand,
                 demands,
                 cfg.provinces,
                 cfg.future_periods,
-                dummy_notes(),
+                demand_notes,
                 sector_data_id,
             )
             for demand in TransportDemand

@@ -22,7 +22,6 @@ from .technology_catalog import (
     Infrastructure,
     InfrastructureTechnology,
     TransportClass,
-    TransportDemand,
     VehicleTechnology,
 )
 from .utilisation import road_capacity_to_activity
@@ -30,44 +29,6 @@ from .utilisation import road_capacity_to_activity
 
 def dummy_notes() -> str:
     return "DUMMY placeholder (D7), not data"
-
-
-def dummy_base_demands(provinces: list[CANOEProvince]) -> pd.DataFrame:
-    """
-    100 billion passenger-km or tonne-km of every demand (50 PJ off-road) in the base
-    year.
-
-    Returns columns `region`, `demand` (`TransportDemand`) and `value`.
-    """
-    return pd.DataFrame(
-        [
-            (region, demand, 50.0 if demand is TransportDemand.OffRoad else 100.0)
-            for region in provinces
-            for demand in TransportDemand
-        ],
-        columns=["region", "demand", "value"],
-    )
-
-
-def dummy_gdp_series() -> pd.DataFrame:
-    """
-    A national GDP growing 1% a year from 2000 to 2100, as the series tables of
-    `canoe.common.projections` (columns `region`, `year`, `value`, `source`).
-    """
-    return pd.DataFrame(
-        [(None, year, 1.01 ** (year - 2000), "DUMMY") for year in range(2000, 2101)],
-        columns=["region", "year", "value", "source"],
-    )
-
-
-def dummy_car_growth_rates(provinces: list[CANOEProvince]) -> pd.DataFrame:
-    """
-    Cars growing 1.5% a year in every province (option `car_demand =
-    "extrapolated"`). Returns columns `region` and `rate`.
-    """
-    return pd.DataFrame(
-        [(region, 0.015) for region in provinces], columns=["region", "rate"]
-    )
 
 
 def dummy_source_survival() -> pd.Series:

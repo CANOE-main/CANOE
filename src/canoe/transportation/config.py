@@ -56,10 +56,6 @@ EmbodiedMaterials = Literal["conventional", "lightweight"]
 # BEVs, 2018 weather): US NHTS or Ontario GGH Transportation Tomorrow Survey
 ChargingProfile = Literal["nhts", "tts"]
 
-# Source of the medium-truck GVWR class shares: Ontario MTO registrations (classes 2b
-# to 7, Ontario only) or Wards national sales shares, 2020 (classes 3 to 7)
-MediumTruckClassSource = Literal["mto", "wards"]
-
 
 class SourceYears(BaseModel):
     """
@@ -203,14 +199,11 @@ class ProxiesConfig(BaseModel):
     """Province whose charging profile every province takes. Only Ontario has
     data."""
 
-    medium_truck_classes: dict[CANOEProvince, MediumTruckClassSource] = {
-        CANOEProvince.ONTARIO: "mto"
-    }
-    """Source of the medium-truck class shares by province; provinces not listed use
-    `medium_truck_classes_default`."""
-
-    medium_truck_classes_default: MediumTruckClassSource = "wards"
-    """Source of the medium-truck class shares of the provinces not listed."""
+    medium_truck_classes: CANOEProvince = CANOEProvince.ONTARIO
+    """Province whose registrations by weight (MTO Report 4) give every province the
+    shares of the medium-truck GVWR classes (2b to 7). Only Ontario has data: the
+    previous module's alternative, Wards national sales shares, is proprietary and
+    not used."""
 
     fuel_shares: dict[CANOEProvince, Literal["CA"] | CANOEProvince] = {
         CANOEProvince.ALBERTA: "CA",
@@ -226,17 +219,17 @@ class ProxiesConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_available(self) -> Self:
-        for name in ("light_duty_class_mix", "vehicle_ages", "charging_profile"):
+        for name in (
+            "light_duty_class_mix",
+            "vehicle_ages",
+            "charging_profile",
+            "medium_truck_classes",
+        ):
             province: CANOEProvince = getattr(self, name)
             if province is not CANOEProvince.ONTARIO:
                 raise ValueError(
                     f"{name}: only Ontario has data (MTO), got {province.short()}"
                 )
-        mto = [p.short() for p, s in self.medium_truck_classes.items() if s == "mto"]
-        if any(p != "ON" for p in mto):
-            raise ValueError(
-                f"medium_truck_classes: MTO covers Ontario only, got {mto}"
-            )
         return self
 
 

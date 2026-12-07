@@ -6,6 +6,7 @@ historical growth that extends observed series.
 import numpy as np
 import pandas as pd
 
+from canoe.common import CANOEProvince
 from canoe.common.projections import DemandProjectionPoint, projected_growth_by_period
 
 from .technology_catalog import TransportDemand
@@ -93,6 +94,161 @@ def extend_beyond_observed(
         index=years,
     )
     return pd.concat([series, extension])
+
+
+def offroad_activity(energy: pd.DataFrame, intensity: pd.DataFrame) -> pd.DataFrame:
+    """
+    Activity of the off-road modes (air, rail, marine) by province and year: the
+    province's energy use over the national energy intensity of the mode in the same
+    year (PJ over MJ per passenger-km or tonne-km is billion passenger-km or
+    tonne-km). CEUD publishes these modes' activity only nationally, so every
+    province is assumed as efficient as the country. The off-road energy demand
+    (`TransportDemand.OffRoad`, PJ) has no intensity and is passed on as it is.
+
+    params:
+    - energy: columns `region`, `demand`, `year` and `value` (PJ), see
+      `loaders.ceud_offroad_energy`
+    - intensity: columns `demand`, `year` and `value` (MJ per passenger-km or
+      tonne-km), see `loaders.ceud_offroad_intensity`
+
+    Returns columns `region`, `demand`, `year` and `value` (billion passenger-km or
+    tonne-km; PJ for the off-road energy demand).
+
+    Raises
+    ------
+    ValueError
+        If a mode has energy use in a year without a national intensity.
+
+    >>> from canoe.common import CANOEProvince
+    >>> ON = CANOEProvince.ONTARIO
+    >>> energy = pd.DataFrame({
+    ...     "region": [ON, ON], "demand": [TransportDemand.PassengerAir, TransportDemand.OffRoad],
+    ...     "year": 2023, "value": [94.29, 49.69],
+    ... })
+    >>> intensity = pd.DataFrame(
+    ...     {"demand": [TransportDemand.PassengerAir], "year": [2023], "value": [1.26787]}
+    ... )
+    >>> offroad_activity(energy, intensity)["value"].round(3).tolist()
+    [74.369, 49.69]
+    """
+    is_energy = energy["demand"].isin([TransportDemand.OffRoad])
+    modes = energy.loc[~is_energy].merge(
+        intensity, on=["demand", "year"], how="left", suffixes=("", "_intensity")
+    )
+    missing = modes.loc[modes["value_intensity"].isna()]
+    if not missing.empty:
+        raise ValueError(
+            "No national energy intensity for "
+            + ", ".join(
+                sorted({f"{r.demand.name} {r.year}" for r in missing.itertuples()})
+            )
+        )
+    modes = modes.assign(value=modes["value"] / modes["value_intensity"])
+    return pd.concat(
+        [modes[["region", "demand", "year", "value"]], energy.loc[is_energy]]
+    ).reset_index(drop=True)
+
+
+def base_year_demands(
+    activity: pd.DataFrame,
+    base_year: int,
+    provinces: list[CANOEProvince],
+    extrapolate: bool,
+) -> pd.DataFrame:
+    """
+    The activity of every demand of `provinces` in `base_year`, the year the demands
+    are projected from. A series observed only up to an earlier year is extended to
+    it (`extend_beyond_observed`, option `beyond_observed_years`).
+
+    params:
+    - activity: columns `region`, `demand`, `year` and `value`, observed years, e.g.
+      `loaders.ceud_road_activity` and `offroad_activity` together
+
+    Returns columns `region`, `demand` and `value`, the `base` of `project_demands`.
+
+    Raises
+    ------
+    ValueError
+        If a province has no activity for a demand, or two values for a year.
+
+    >>> ON = CANOEProvince.ONTARIO
+    >>> activity = pd.DataFrame(
+    ...     [(ON, d, y, 80.0 if y == 2022 else 84.2) for d in TransportDemand for y in (2022, 2023)],
+    ...     columns=["region", "demand", "year", "value"],
+    ... )
+    >>> base_year_demands(activity, 2023, [ON], False)["value"].unique().tolist()
+    [84.2]
+    >>> base = base_year_demands(activity, 2024, [ON], False)
+    >>> base["value"].unique().tolist()  # held at the last observed year
+    [84.2]
+    """
+    activity = activity.loc[activity["region"].isin(provinces)]
+    duplicated = activity.loc[activity.duplicated(["region", "demand", "year"])]
+    if not duplicated.empty:
+        raise ValueError(
+            "Activity given twice for "
+            + ", ".join(
+                sorted(
+                    {
+                        f"{r.region.short()} {r.demand.name} {r.year}"
+                        for r in duplicated.itertuples()
+                    }
+                )
+            )
+        )
+    missing = [
+        f"{region.short()} {demand.name}"
+        for region in provinces
+        for demand in TransportDemand
+        if activity.loc[
+            (activity["region"] == region) & (activity["demand"] == demand)
+        ].empty
+    ]
+    if missing:
+        raise ValueError(f"No activity for {', '.join(missing)}")
+    rows = [
+        (
+            region,
+            demand,
+            float(
+                extend_beyond_observed(
+                    series.set_index("year")["value"], base_year, extrapolate
+                )[base_year]
+            ),
+        )
+        for (region, demand), series in activity.groupby(
+            ["region", "demand"], sort=False
+        )
+    ]
+    return pd.DataFrame(rows, columns=["region", "demand", "value"])
+
+
+def car_growth_rates(
+    activity: pd.DataFrame, provinces: list[CANOEProvince]
+) -> pd.DataFrame:
+    """
+    Historical growth rate of the car passenger-km of each province
+    (`historical_growth_rate`), for the option `car_demand = "extrapolated"`.
+
+    params:
+    - activity: columns `region`, `demand`, `year` and `value`, e.g.
+      `loaders.ceud_road_activity`; only the cars are read
+
+    Returns columns `region` and `rate`, the `growth_rates` of `car_growth_by_period`.
+    """
+    cars = activity.loc[activity["demand"].isin([TransportDemand.Cars])]
+    return pd.DataFrame(
+        [
+            (
+                region,
+                historical_growth_rate(
+                    cars.loc[cars["region"] == region].set_index("year")["value"]
+                ),
+            )
+            for region in provinces
+        ],
+        columns=["region", "rate"],
+    )
 
 
 def car_growth_by_period(

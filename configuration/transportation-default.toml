@@ -108,9 +108,7 @@ medium_heavy_duty = 1.2  # medium and heavy trucks, buses
 light_duty_class_mix = "ON"
 vehicle_ages = "ON"
 charging_profile = "ON"
-# Medium-truck GVWR class shares: "mto" (Ontario only) or "wards" (national)
-medium_truck_classes = { ON = "mto" }
-medium_truck_classes_default = "wards"
+medium_truck_classes = "ON"   # GVWR class shares (MTO Report 4)
 # StatCan fuel shares of the existing stock for provinces whose data is suppressed:
 # a province or "CA" (Canada)
 fuel_shares = { AB = "CA", NLLAB = "CA" }

@@ -63,7 +63,7 @@ class TestDefaultConfig:
             CANOEProvince.ALBERTA: "CA",
             CANOEProvince.NEWFOUNDLAND_AND_LABRADOR: "CA",
         }
-        assert config.proxies.medium_truck_classes == {CANOEProvince.ONTARIO: "mto"}
+        assert config.proxies.medium_truck_classes == CANOEProvince.ONTARIO
 
     def test_optional_tables(self, base: CANOEBaseConfig):
         raw = _raw()
@@ -90,9 +90,10 @@ class TestValidation:
         with pytest.raises(ValidationError, match="only Ontario has data"):
             _config(base, proxies={"vehicle_ages": "QC"})
 
-    def test_rejects_mto_outside_ontario(self, base: CANOEBaseConfig):
-        with pytest.raises(ValidationError, match="MTO covers Ontario only"):
-            _config(base, proxies={"medium_truck_classes": {"QC": "mto"}})
+    def test_rejects_wards(self, base: CANOEBaseConfig):
+        # Wards shares are proprietary: MTO (Ontario) is the only source
+        with pytest.raises(ValidationError, match="medium_truck_classes"):
+            _config(base, proxies={"medium_truck_classes": "wards"})
 
     def test_rejects_non_positive_evs_per_port(self, base: CANOEBaseConfig):
         with pytest.raises(ValidationError, match="light_duty_evs_per_port"):
