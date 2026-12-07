@@ -7,7 +7,7 @@
 # ####################################################################################
 [compiler.base]
 schema_version = "4.0"
-db_output_dir = "../canoe-pwd/canoe-new-cache-test.sqlite"
+db_output_dir = "../canoe-pwd/canoe.sqlite"
 # Version in the data set codes (e.g. COMHR003), inherited by the sectors
 data_version = "003"
 existing_periods = [

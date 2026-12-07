@@ -144,20 +144,117 @@ def survival_curves(
     )
 
 
-def median_lifetimes(
-    curves: dict[TransportClass, pd.Series], provinces: list[CANOEProvince]
-) -> pd.DataFrame:
+def survival_from_annual_rates(rates: pd.Series) -> pd.Series:
     """
-    The lifetime rows (see `VehicleParameters.lifetime`) of the classes in `curves`:
-    their `median_lifetime`, in every province.
+    Survival curve (share of a cohort alive by age) from annual survival rates, the
+    form of EPA MOVES: the rate at age a is the share of the vehicles of age a that
+    reach a + 1, so a cohort starts whole at age 0 and survives to each age by the
+    product of the rates of the ages before it. The curve ends one year after the
+    last rate.
 
-    Returns columns `region`, `transport_class` and `lifetime`.
+    params:
+    - rates: annual survival rate (0-1) by age (index), every year from 0
+
+    >>> survival_from_annual_rates(pd.Series([1.0, 0.9, 0.5])).round(3).to_dict()
+    {0: 1.0, 1: 1.0, 2: 0.9, 3: 0.45}
     """
-    return pd.DataFrame(
-        [
-            (region, transport_class, float(median_lifetime(curve)))
-            for region in provinces
-            for transport_class, curve in curves.items()
-        ],
-        columns=["region", "transport_class", "lifetime"],
+    rates = rates.sort_index()
+    if [int(a) for a in rates.index] != list(range(len(rates))):
+        raise ValueError(
+            f"Annual survival rates must give every age from 0: {rates.to_dict()}"
+        )
+    survival = rates.cumprod()
+    return pd.concat(
+        [pd.Series([1.0], index=[0]), survival.set_axis(survival.index + 1)]
     )
+
+
+def survival_from_scrappage_rates(rates: pd.Series) -> pd.Series:
+    """
+    Survival curve from annual scrappage rates, the form of EIA NEMS: the rate at
+    age a is the share of the vehicles of age a scrapped during that year, from age
+    1. A cohort starts whole at age 0 and survives to each age by the product of one
+    minus the rates up to it.
+
+    params:
+    - rates: annual scrappage rate (0-1) by age (index), every year from 1
+
+    >>> survival_from_scrappage_rates(pd.Series([0.1, 0.5], index=[1, 2])).round(3).to_dict()
+    {0: 1.0, 1: 0.9, 2: 0.45}
+    """
+    rates = rates.sort_index()
+    if [int(a) for a in rates.index] != list(range(1, len(rates) + 1)):
+        raise ValueError(
+            f"Scrappage rates must give every age from 1: {rates.to_dict()}"
+        )
+    return pd.concat([pd.Series([1.0], index=[0]), (1 - rates).cumprod()])
+
+
+def source_class_series(
+    frame: pd.DataFrame, source_class: str, column: str
+) -> pd.Series:
+    """`column` of the rows of `source_class` in a survival source, by age."""
+    rows = frame.loc[frame["source_class"] == source_class]
+    if rows.empty:
+        raise ValueError(f"No survival data for source class {source_class!r}")
+    return rows.set_index("age")[column]
+
+
+def class_survival_curves(
+    source: str,
+    moves_rates: pd.DataFrame,
+    nhtsa_survival: pd.DataFrame,
+    nems_scrappage: pd.DataFrame,
+) -> dict[TransportClass, pd.Series]:
+    """
+    The source survival curve of each class with one (`has_survival_curve`), before
+    its tail (see `survival_with_tail`), option `[lifetimes] survival_source`:
+
+    - `moves`: EPA MOVES6 passenger cars (cars), light-duty trucks (passenger and
+      freight light trucks), heavy-duty vehicles (medium and heavy trucks: MOVES has
+      one curve for buses, single-unit and combination trucks, so medium trucks
+      retire as heavy ones).
+    - `nhtsa_nems`: NHTSA CAFE cars (cars) and class 2b/3 trucks (medium trucks),
+      EIA NEMS class 7-8 scrappage (heavy trucks). Light trucks would weight the NHTSA
+      vans/SUVs and pickups by the light-duty class mix (MTO registrations), which
+      comes with the efficiency card.
+
+    params:
+    - moves_rates: columns `source_class`, `age`, `rate`, see
+      `loaders.get_moves_survival_rates`
+    - nhtsa_survival: columns `source_class`, `age`, `survival`, see
+      `loaders.get_nhtsa_survival`
+    - nems_scrappage: columns `source_class`, `age`, `rate`, see
+      `loaders.get_nems_scrappage_rates`
+
+    Raises
+    ------
+    ValueError
+        If a source class is missing, or for `nhtsa_nems` (light trucks not yet
+        available).
+    """
+    C = TransportClass
+    if source == "moves":
+        cars = "Passenger Cars"
+        light_trucks = "Light-duty Trucks (Passenger and Light Commercial)"
+        heavy_duty = (
+            "Heavy-duty Vehicles (Buses, Single Unit Trucks and Combination Trucks)"
+        )
+        return {
+            transport_class: survival_from_annual_rates(
+                source_class_series(moves_rates, source_class, "rate")
+            )
+            for transport_class, source_class in [
+                (C.Cars, cars),
+                (C.PassengerLightTrucks, light_trucks),
+                (C.FreightLightTrucks, light_trucks),
+                (C.MediumTrucks, heavy_duty),
+                (C.HeavyTrucks, heavy_duty),
+            ]
+        }
+    if source == "nhtsa_nems":
+        raise ValueError(
+            "survival_source = 'nhtsa_nems' needs the light-duty class mix (MTO) to "
+            + "weight the NHTSA light-truck curves; not available yet, use 'moves'"
+        )
+    raise ValueError(f"Unknown survival source {source!r}")

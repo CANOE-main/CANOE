@@ -114,8 +114,8 @@ class VehicleParameters:
         By technology, column `capacity`, in the capacity units of the class (see
         `TransportClass.capacity_units`); existing vintages only.
     lifetime : pd.DataFrame
-        By class, column `lifetime` (years), the same for every powertrain, existing
-        and new.
+        By class and powertrain (columns `region`, `transport_class`, `powertrain`),
+        column `lifetime` (years), the same for existing and new vintages.
     capacity_to_activity : pd.DataFrame
         By class, column `capacity_to_activity`: activity per unit of capacity and
         year (road vehicles: per thousand vehicles). Required for road vehicles;
@@ -268,7 +268,8 @@ def build_vehicle_technology(
 
     efficiency = rows_in_regions(efficiency, regions)
     lifetime = rows_in_regions(
-        rows_of_class(parameters.lifetime, transport_class), regions
+        rows_of_powertrain(parameters.lifetime, transport_class, technology.powertrain),
+        regions,
     )
     capacity_to_activity = rows_in_regions(
         rows_of_class(parameters.capacity_to_activity, transport_class), regions

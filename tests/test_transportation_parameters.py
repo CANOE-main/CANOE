@@ -20,6 +20,7 @@ from canoe.transportation.infrastructure import (
     charger_capacity_factors,
     charging_capacity_factors,
 )
+from canoe.transportation.lifetimes import bus_lifetimes, vehicle_lifetimes
 from canoe.transportation.loaders import (
     ceud_offroad_energy,
     ceud_offroad_intensity,
@@ -27,9 +28,11 @@ from canoe.transportation.loaders import (
 )
 from canoe.transportation.stocks import without_negligible_capacity
 from canoe.transportation.survival import (
+    class_survival_curves,
     median_lifetime,
-    median_lifetimes,
     survival_curves,
+    survival_from_annual_rates,
+    survival_from_scrappage_rates,
     survival_with_tail,
 )
 from canoe.transportation.technology_catalog import (
@@ -339,7 +342,93 @@ class TestSurvival:
         assert set(frame["vintage"]) == {2020, 2025, 2030}
         assert set(frame["transport_class"]) == {TransportClass.Cars}
         assert len(frame) == 3 * 4
-        assert median_lifetimes(curves, [ON, QC])["lifetime"].tolist() == [1.0, 1.0]
+
+    def test_moves_rates_compound_from_age_zero(self):
+        # The rate at age a takes a vehicle of age a to a + 1
+        survival = survival_from_annual_rates(pd.Series([0.9, 0.5, 0.5]))
+        assert survival.round(4).tolist() == [1.0, 0.9, 0.45, 0.225]
+
+    def test_nems_scrappage_from_age_one(self):
+        survival = survival_from_scrappage_rates(pd.Series([0.5, 0.5], index=[1, 2]))
+        assert survival.tolist() == [1.0, 0.5, 0.25]
+
+    def test_moves_classes(self):
+        rates = pd.DataFrame(
+            [
+                (source, age, 0.9)
+                for source in (
+                    "Passenger Cars",
+                    "Light-duty Trucks (Passenger and Light Commercial)",
+                    "Heavy-duty Vehicles (Buses, Single Unit Trucks and Combination Trucks)",
+                )
+                for age in range(3)
+            ],
+            columns=["source_class", "age", "rate"],
+        )
+        curves = class_survival_curves("moves", rates, pd.DataFrame(), pd.DataFrame())
+        assert set(curves) == {c for c in TransportClass if c.has_survival_curve()}
+        # Medium trucks retire as heavy ones: MOVES has one heavy-duty curve
+        assert curves[TransportClass.MediumTrucks].equals(
+            curves[TransportClass.HeavyTrucks]
+        )
+
+    def test_nhtsa_nems_needs_the_class_mix(self):
+        with pytest.raises(ValueError, match="light-duty class mix"):
+            class_survival_curves(
+                "nhtsa_nems", pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+            )
+
+
+class TestLifetimes:
+    BUSES = (
+        VehicleTechnology(TransportClass.TransitBuses, Powertrain.Diesel, True),
+        VehicleTechnology(TransportClass.SchoolBuses, Powertrain.FuelCell, False),
+    )
+    USEFUL_LIFE = pd.DataFrame(
+        {
+            "region": [None, None, ON, ON],
+            "year": [2020, 2020, 2016, 2020],
+            "bus_type": ["Diesel buses", "Electric buses"] + ["Diesel buses"] * 2,
+            "lifetime": [13.0, 15.0, 16.0, 12.0],
+        }
+    )
+
+    def test_buses_latest_provincial_survey_else_canada(self):
+        lifetimes = bus_lifetimes(self.USEFUL_LIFE, list(self.BUSES), [ON, QC])
+        values = {(r.region, r.powertrain): r.lifetime for r in lifetimes.itertuples()}
+        assert values == {
+            (ON, Powertrain.Diesel): 12.0,
+            (QC, Powertrain.Diesel): 13.0,
+            # Fuel cell buses take the electric buses' life
+            (ON, Powertrain.FuelCell): 15.0,
+            (QC, Powertrain.FuelCell): 15.0,
+        }
+
+    def test_every_technology_gets_one(self):
+        cars = VehicleTechnology(TransportClass.Cars, Powertrain.Gasoline, False)
+        rail = VehicleTechnology(TransportClass.FreightRail, Powertrain.Diesel, False)
+        curve = pd.Series([1.0, 0.8, 0.4, 0.0])
+        lifetimes = vehicle_lifetimes(
+            [cars, rail, *self.BUSES],
+            [ON],
+            {TransportClass.Cars: curve},
+            bus_lifetimes(self.USEFUL_LIFE, list(self.BUSES), [ON]),
+            pd.DataFrame(
+                {"transport_class": [TransportClass.FreightRail], "lifetime": [25.0]}
+            ),
+        )
+        assert dict(zip(lifetimes["transport_class"], lifetimes["lifetime"])) == {
+            TransportClass.Cars: 2.0,
+            TransportClass.FreightRail: 25.0,
+            TransportClass.TransitBuses: 12.0,
+            TransportClass.SchoolBuses: 15.0,
+        }
+
+    def test_missing_lifetime(self):
+        rail = VehicleTechnology(TransportClass.FreightRail, Powertrain.Diesel, False)
+        empty = pd.DataFrame(columns=["transport_class", "lifetime"])
+        with pytest.raises(ValueError, match="No lifetime for T_HDV_RF_DSL-NEW ON"):
+            vehicle_lifetimes([rail], [ON], {}, pd.DataFrame(columns=["region"]), empty)
 
 
 class TestCosts:

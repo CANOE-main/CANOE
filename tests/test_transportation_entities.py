@@ -138,12 +138,12 @@ def _dummy_parameters(technologies: list[VehicleTechnology]) -> VehicleParameter
         ),
         lifetime=pd.DataFrame(
             [
-                (region, transport_class, LIFETIME)
+                (region, t.transport_class, t.powertrain, LIFETIME)
                 for region in REGIONS
-                for transport_class in TransportClass
+                for t in technologies
             ],
-            columns=["region", "transport_class", "lifetime"],
-        ),
+            columns=["region", "transport_class", "powertrain", "lifetime"],
+        ).drop_duplicates(),
         capacity_to_activity=pd.DataFrame(
             [(region, c, 1.3) for region in REGIONS for c in road_classes],
             columns=["region", "transport_class", "capacity_to_activity"],

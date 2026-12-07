@@ -9,7 +9,6 @@ The values are sized so the model can be feasible: the existing stock serves hal
 each demand in the first model period, and the chargers' forced output is small.
 """
 
-import numpy as np
 import pandas as pd
 
 from canoe.common import CANOEEmission, CANOEFuel, CANOEProvince
@@ -29,34 +28,6 @@ from .utilisation import road_capacity_to_activity
 
 def dummy_notes() -> str:
     return "DUMMY placeholder (D7), not data"
-
-
-def dummy_source_survival() -> pd.Series:
-    """
-    A source survival curve stopping at 25 years with 4% still on the road: a
-    Weibull curve (shape 3, scale 17 years), retiring faster with age, median 16
-    years.
-    """
-    return pd.Series(
-        [float(np.exp(-((age / 17) ** 3))) for age in range(26)], index=range(26)
-    )
-
-
-def dummy_fixed_lifetimes(provinces: list[CANOEProvince]) -> pd.DataFrame:
-    """
-    Lifetimes of the classes without a survival curve: 15 years (motorcycles,
-    buses), 30 (air, rail, marine). Returns columns `region`, `transport_class` and
-    `lifetime`.
-    """
-    return pd.DataFrame(
-        [
-            (region, c, 15.0 if c.is_road() else 30.0)
-            for region in provinces
-            for c in TransportClass
-            if not c.has_survival_curve()
-        ],
-        columns=["region", "transport_class", "lifetime"],
-    )
 
 
 def dummy_vehicle_parameters(
@@ -112,10 +83,13 @@ def dummy_vehicle_parameters(
         row.transport_class: row.capacity_to_activity for row in road_c2a.itertuples()
     }
     capacity_factor = 0.02
-    # Years until no vehicle of a vintage is left, by class (the same everywhere)
-    end_of_life = {
-        row.transport_class: row.lifetime for row in lifetime.itertuples()
-    } | {
+    # Years until no vehicle of a vintage is left: the end of its class's survival
+    # curve (the same everywhere), else its lifetime
+    lifetimes = {
+        (row.region, row.transport_class, row.powertrain): row.lifetime
+        for row in lifetime.itertuples()
+    }
+    curve_end = {
         transport_class: float(rows["age"].max())
         for transport_class, rows in survival_curve.groupby("transport_class")
     }
@@ -223,7 +197,12 @@ def dummy_vehicle_parameters(
                 (*row(r, t, v), period, 1.0)
                 for r, t, v in keys
                 for period in model_periods
-                if v <= period < v + end_of_life[t.transport_class]
+                if v
+                <= period
+                < v
+                + curve_end.get(
+                    t.transport_class, lifetimes[(r, t.transport_class, t.powertrain)]
+                )
             ],
             columns=[*columns, "period", "cost"],
         ),

@@ -20,11 +20,9 @@ from .demand import (
     project_demands,
 )
 from .dummy_parameters import (
-    dummy_fixed_lifetimes,
     dummy_infrastructure_parameters,
     dummy_notes,
     dummy_range_shares,
-    dummy_source_survival,
     dummy_vehicle_parameters,
 )
 from .entities import (
@@ -35,16 +33,26 @@ from .entities import (
     build_range_group,
     build_vehicle_technologies,
 )
+from .lifetimes import (
+    bus_lifetimes,
+    lifetime_notes,
+    survival_curve_notes,
+    vehicle_lifetimes,
+)
 from .loaders import (
     ceud_offroad_energy,
     ceud_offroad_intensity,
     ceud_road_activity,
+    get_bus_useful_life,
+    get_manual_lifetimes,
+    get_moves_survival_rates,
+    get_nems_scrappage_rates,
+    get_nhtsa_survival,
     read_ceud_transportation,
 )
 from .stocks import without_negligible_capacity
-from .survival import median_lifetimes, survival_curves, survival_with_tail
+from .survival import class_survival_curves, survival_curves, survival_with_tail
 from .technology_catalog import (
-    TransportClass,
     TransportDemand,
     infrastructure_technologies,
     range_groups,
@@ -154,22 +162,33 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         # sources. Until then, dummy inputs (D7) through the functions the options
         # drive.
 
-        # Classes with a survival curve: the median as lifetime (for the vintages
-        # without a curve, or every vintage if curves are off)
+        # Lifetimes: classes with a survival curve (cars, light trucks, trucks) take
+        # its median (for the vintages without a curve, or every vintage if curves
+        # are off); buses the StatCan useful life; the rest the manual table
+        source_curves = class_survival_curves(
+            cfg.lifetimes.survival_source,
+            get_moves_survival_rates(cfg.data_cache_config),
+            get_nhtsa_survival(cfg.data_cache_config),
+            get_nems_scrappage_rates(cfg.data_cache_config),
+        )
         curves = {
             transport_class: survival_with_tail(
-                dummy_source_survival(),
+                curve,
                 cfg.lifetimes.tail_survival_threshold,
                 cfg.lifetimes.survival_curve_max_age,
             )
-            for transport_class in TransportClass
-            if transport_class.has_survival_curve()
+            for transport_class, curve in source_curves.items()
         }
-        lifetime = pd.concat(
-            [
-                median_lifetimes(curves, cfg.provinces),
-                dummy_fixed_lifetimes(cfg.provinces),
-            ]
+        # The chargers' and H2 stations' lifetimes come with the chargers card
+        manual_lifetimes, _ = get_manual_lifetimes(cfg.data_cache_config)
+        lifetime = vehicle_lifetimes(
+            vehicles,
+            cfg.provinces,
+            curves,
+            bus_lifetimes(
+                get_bus_useful_life(cfg.data_cache_config), vehicles, cfg.provinces
+            ),
+            manual_lifetimes,
         )
         survival_curve = survival_curves(
             curves if cfg.lifetimes.survival_curves else {},
@@ -195,6 +214,8 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             existing_capacity=without_negligible_capacity(
                 vehicle_parameters.existing_capacity, cfg.existing_capacity_tolerance
             ),
+            lifetime_notes=lifetime_notes(cfg.lifetimes.survival_source),
+            survival_curve_notes=survival_curve_notes(cfg.lifetimes.survival_source),
         )
         range_shares = dummy_range_shares(vehicles, cfg.provinces, cfg.future_periods)
         infrastructure_parameters = dummy_infrastructure_parameters(

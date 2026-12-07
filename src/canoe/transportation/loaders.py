@@ -15,7 +15,13 @@ from loguru import logger
 
 from canoe.common import CANOEProvince, GoldConnectorConfig
 
-from .technology_catalog import TransportDemand
+from .technology_catalog import Infrastructure, TransportClass, TransportDemand
+
+
+def cached_dataset_path(cache_config: GoldConnectorConfig, dataset: str) -> Path:
+    """Path of the silver parquet of `dataset` in the cache."""
+    cache_path = cache_config.cache_dir / Path("silver") / cache_config.cache_date
+    return cache_path / dataset / f"{dataset}_{cache_config.cache_date}.parquet"
 
 
 def read_ceud_transportation(cache_config: GoldConnectorConfig) -> pd.DataFrame:
@@ -26,11 +32,170 @@ def read_ceud_transportation(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     year, full precision. Read by `ceud_road_activity`, `ceud_offroad_energy` and
     `ceud_offroad_intensity`.
     """
-    dataset = "nrcan_ceud"
-    cache_path = cache_config.cache_dir / Path("silver") / cache_config.cache_date
-    file_path = cache_path / dataset / f"{dataset}_{cache_config.cache_date}.parquet"
     logger.debug("Loading cached CEUD transportation tables")
-    return pd.read_parquet(file_path)
+    return pd.read_parquet(cached_dataset_path(cache_config, "nrcan_ceud"))
+
+
+def get_moves_survival_rates(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    EPA MOVES6 annual survival rates (technical report EPA-420-R-26-010, Table C-1,
+    cached as `epa_moves_survival`): for each source class and age 0 to 40, the
+    share of the vehicles of that age that survive to the next year (a conditional
+    rate, not the share of a cohort still alive).
+
+    Returns columns `source_class` ("Passenger Cars", "Light-duty Trucks (Passenger
+    and Light Commercial)", "Heavy-duty Vehicles (Buses, Single Unit Trucks and
+    Combination Trucks)", "Motorcycles"), `age` and `rate`.
+    """
+    logger.debug("Loading cached EPA MOVES survival rates")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "epa_moves_survival"))
+    if set(raw["unit"]) != {"annual survival-rate fraction"}:
+        raise ValueError(f"EPA MOVES survival in {set(raw['unit'])}")
+    return pd.DataFrame(
+        {
+            "source_class": raw["source_vehicle_class_label"].to_numpy(),
+            "age": raw["vehicle_age"].astype(int).to_numpy(),
+            "rate": raw["annual_survival_rate"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_nhtsa_survival(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    NHTSA CAFE model survival (`parameters_ref.xlsx`, sheet "Vehicle Age Data",
+    cached as `nhtsa_cafe_survival`): for each source class and age 0 to 39, the
+    share of a cohort still on the road (cumulative).
+
+    Returns columns `source_class` ("Cars", "Vans/SUVs", "Pickups", "2b/3 Trucks"),
+    `age` and `survival`.
+    """
+    logger.debug("Loading cached NHTSA CAFE survival")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "nhtsa_cafe_survival"))
+    return pd.DataFrame(
+        {
+            "source_class": raw["source_vehicle_class_label"].to_numpy(),
+            "age": raw["vehicle_age"].astype(int).to_numpy(),
+            "survival": raw["survival_rate"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_nems_scrappage_rates(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    EIA NEMS heavy-truck scrappage (`trnhdvx.xlsx`, sheet "trnhdv", cached as
+    `eia_nems_scrappage`): for each truck class and age 1 to 34, the share of the
+    trucks of that age scrapped during the year (a conditional rate).
+
+    Returns columns `source_class` ("Cls 3", "Cls 4-6", "Cls 7-8"), `age` and
+    `rate`.
+    """
+    logger.debug("Loading cached EIA NEMS scrappage rates")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "eia_nems_scrappage"))
+    if set(raw["unit"]) != {"annual scrappage-rate fraction"}:
+        raise ValueError(f"EIA NEMS scrappage in {set(raw['unit'])}")
+    return pd.DataFrame(
+        {
+            "source_class": raw["source_vehicle_class_label"].to_numpy(),
+            "age": raw["vehicle_age"].astype(int).to_numpy(),
+            "rate": raw["annual_scrappage_rate"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_bus_useful_life(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Average expected useful life of public transit buses by type (StatCan Table
+    34-10-0254-01, cached as `statcan_34100254`), by province and Canada, survey
+    years 2016, 2018 and 2020. Suppressed and missing cells are left out.
+
+    Returns columns `region` (`CANOEProvince`, None for Canada; the territories are
+    left out), `year`, `bus_type` (the table's row without its suffix: "Diesel
+    buses", "Electric buses", "Natural gas buses", "Hybrid buses (includes diesel,
+    biodiesel and natural gas)", ...) and `lifetime` (years).
+    """
+    logger.debug("Loading cached StatCan public transit bus useful life")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "statcan_34100254"))
+    suffix = ", average expected useful life"
+    asset = raw["public_transit_assets_average_expected_useful_life"]
+    rows = raw.loc[
+        asset.str.contains("buses", case=False)
+        & raw["scaled_value"].notna()
+        & raw["region_code"].isin([*(p.short() for p in CANOEProvince), "CAN"])
+    ]
+    if set(rows["units"]) != {"Average years"}:
+        raise ValueError(f"StatCan bus useful life in {set(rows['units'])}")
+    return pd.DataFrame(
+        {
+            "region": [
+                None if code == "CAN" else CANOEProvince(code)
+                for code in rows["region_code"]
+            ],
+            "year": rows["reference_period"].astype(int).to_numpy(),
+            "bus_type": rows["public_transit_assets_average_expected_useful_life"]
+            .str.removesuffix(suffix)
+            .to_numpy(),
+            "lifetime": rows["scaled_value"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_manual_lifetimes(
+    cache_config: GoldConnectorConfig,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Lifetimes of the previous module's reviewed manual table (`lifetime_process.csv`,
+    cached as `transport_manual_lifetimes`): motorcycles (Canada Energy Policy
+    Simulator), air, rail and marine (CIMS), chargers (Open Energy Outlook) and H2
+    stations (HDSAM). One value for every province and powertrain.
+
+    Returns two frames: by `transport_class` and by `infrastructure` (both
+    chargers, both H2 stations), each with column `lifetime` (years).
+
+    Raises
+    ------
+    ValueError
+        If a category of the table is unknown, or one of these lifetimes is missing.
+    """
+    CLASSES = {
+        "motorcycles": [TransportClass.Motorcycles],
+        "passenger_air": [TransportClass.PassengerAir],
+        "freight_air": [TransportClass.FreightAir],
+        "passenger_rail": [TransportClass.PassengerRail],
+        "freight_rail": [TransportClass.FreightRail],
+        "freight_marine": [TransportClass.FreightMarine],
+    }
+    INFRASTRUCTURE = {
+        "charger": [
+            Infrastructure.LightDutyChargers,
+            Infrastructure.MediumHeavyDutyChargers,
+        ],
+        "h2_refuel": [
+            Infrastructure.LightDutyH2Stations,
+            Infrastructure.MediumHeavyDutyH2Stations,
+        ],
+    }
+    logger.debug("Loading cached manual transportation lifetimes")
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "transport_manual_lifetimes")
+    )
+    unknown = set(raw["category"]) - set(CLASSES) - set(INFRASTRUCTURE)
+    missing = (set(CLASSES) | set(INFRASTRUCTURE)) - set(raw["category"])
+    if unknown or missing or set(raw["sub_category"]) != {"all"}:
+        raise ValueError(
+            f"Manual lifetimes: unknown categories {sorted(unknown)}, missing "
+            + f"{sorted(missing)}, sub-categories {sorted(set(raw['sub_category']))}"
+        )
+    lifetime = dict(zip(raw["category"], raw["lifetime"].astype(float)))
+    return (
+        pd.DataFrame(
+            [(c, lifetime[k]) for k, classes in CLASSES.items() for c in classes],
+            columns=["transport_class", "lifetime"],
+        ),
+        pd.DataFrame(
+            [(i, lifetime[k]) for k, items in INFRASTRUCTURE.items() for i in items],
+            columns=["infrastructure", "lifetime"],
+        ),
+    )
 
 
 def ceud_road_activity(ceud: pd.DataFrame) -> pd.DataFrame:
