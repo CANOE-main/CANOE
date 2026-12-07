@@ -153,6 +153,7 @@ class TechnologyEntity:
     - a storage duration or seasonal storage on a technology that is not storage
     - reserve capacity derates on a technology not in the reserve, or for a
       (region, vintage) without any efficiency
+    - retirement on storage or on a technology with unlimited capacity
     - ramp rates outside (0, 1]
 
     Parameters
@@ -247,6 +248,7 @@ class TechnologyEntity:
         self.unlimited_capacity: int = 0
         self.reserve: int = 0
         self.curtailable: int = 0
+        self.retirable: int = 0
         self.seasonal_storage: int = 0
 
         # Set-able parameters
@@ -361,6 +363,21 @@ class TechnologyEntity:
         produce less than its capacity factor allows, e.g. wind and solar.
         """
         self.curtailable = int(curtailable)
+        return self
+
+    def set_retirable(self, retirable: bool = True):
+        """
+        Let the model retire the technology's capacity before the end of its lifetime
+        (`retire` column, Temoa's economic retirement): retired capacity stops
+        producing and paying fixed costs, while the investment already made is still
+        paid. Not for storage (Temoa can't retire it) or unlimited capacity.
+
+        Retirement is an option the model values when choosing what to build, so
+        setting it on a technology with new capacity makes building it cheaper in
+        effect; set it on technologies that only hold existing capacity unless that
+        is intended.
+        """
+        self.retirable = int(retirable)
         return self
 
     def set_seasonal_storage(self, seasonal: bool = True):
@@ -1422,6 +1439,15 @@ class TechnologyEntity:
                         + f"(0, 1] at {record['region']}"
                     )
 
+        # Temoa retires capacity of non-storage technologies with capacity only
+        if self.retirable and (
+            self.flag == TechnologyTypeCode.PS or self.unlimited_capacity
+        ):
+            raise ValueError(
+                f"Technology {self.name}: retirement on a storage technology or one "
+                + "with unlimited capacity"
+            )
+
         # The reserve margin only counts technologies in the reserve
         if not self.reserve and self.reserve_capacity_derate:
             raise ValueError(
@@ -1724,6 +1750,7 @@ class TechnologyEntity:
             annual=self.annual,
             reserve=self.reserve,
             curtail=self.curtailable,
+            retire=self.retirable,
             seas_stor=self.seasonal_storage,
             data_id=options.dataset_code(),
         )

@@ -332,7 +332,7 @@ def dummy_infrastructure_parameters(
     model_periods: list[int],
     time_slices: list[TimeSlice] | None,
     light_duty_utilisation: float,
-    light_duty_utilisation_floor: float,
+    light_duty_charging_flexibility: float,
     medium_heavy_duty_utilisation: float,
 ) -> InfrastructureParameters:
     """
@@ -407,7 +407,7 @@ def dummy_infrastructure_parameters(
         capacity_factor=charger_capacity_factors(
             provinces,
             light_duty_utilisation,
-            light_duty_utilisation_floor,
+            light_duty_charging_flexibility,
             medium_heavy_duty_utilisation,
             with_profile=profile is not None,
         ),

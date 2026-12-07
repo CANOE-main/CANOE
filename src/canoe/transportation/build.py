@@ -173,7 +173,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             cfg.future_periods,
             TimeSlice.all_year() if cfg.chargers.charging_profile is not None else None,
             cfg.chargers.light_duty_utilisation,
-            cfg.chargers.light_duty_utilisation_floor,
+            cfg.chargers.light_duty_charging_flexibility,
             cfg.chargers.medium_heavy_duty_utilisation,
         )
         infrastructure_parameters = replace(

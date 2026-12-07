@@ -509,7 +509,7 @@ class TestOffroad:
         ).fetchall() == [("T_h2_mhdv", "T_D_PKM_HDV_R")]
         assert db.execute(
             "SELECT flag FROM commodity WHERE name = 'T_h2_mhdv'"
-        ).fetchall() == [("p",)]
+        ).fetchall() == [("a",)]
 
     def test_offroad_energy_is_a_diesel_pass_through(self, db: sqlite3.Connection):
         _offroad_entities().build(db)
@@ -643,7 +643,7 @@ class TestExistingRoad:
         ).fetchall() == [("T_elc_mhdv_chrg",)]
         assert db.execute(
             "SELECT name, flag FROM commodity WHERE name LIKE 'T_elc%' ORDER BY name"
-        ).fetchall() == [("T_elc_ldv_chrg", "p"), ("T_elc_mhdv_chrg", "p")]
+        ).fetchall() == [("T_elc_ldv_chrg", "a"), ("T_elc_mhdv_chrg", "a")]
 
     @pytest.mark.parametrize(
         ("field", "message"),
@@ -766,16 +766,17 @@ class TestInfrastructure:
     def test_every_technology_of_the_catalog(self, db: sqlite3.Connection):
         _all_entities(RangeRepresentation.NewCapacityShares).build(db)
 
+        # Only the existing chargers (no investment) can retire early
         assert db.execute(
-            "SELECT tech, annual FROM technology "
+            "SELECT tech, annual, retire FROM technology "
             + "WHERE tech LIKE '%CHRG%' OR tech LIKE '%REFUEL%' ORDER BY tech"
         ).fetchall() == [
-            ("T_H2_LDV_REFUEL-NEW", 1),
-            ("T_H2_MHDV_REFUEL-NEW", 1),
-            ("T_LDV_CHRG-EXS", 0),
-            ("T_LDV_CHRG-NEW", 0),
-            ("T_MHDV_CHRG-EXS", 1),
-            ("T_MHDV_CHRG-NEW", 1),
+            ("T_H2_LDV_REFUEL-NEW", 1, 0),
+            ("T_H2_MHDV_REFUEL-NEW", 1, 0),
+            ("T_LDV_CHRG-EXS", 0, 1),
+            ("T_LDV_CHRG-NEW", 0, 0),
+            ("T_MHDV_CHRG-EXS", 1, 1),
+            ("T_MHDV_CHRG-NEW", 1, 0),
         ]
 
     def test_chargers_in_gigawatts(self, db: sqlite3.Connection):

@@ -120,13 +120,17 @@ class ChargersConfig(BaseModel):
     light_duty_utilisation: float = Field(default=0.2, gt=0, le=1)
     """Annual utilisation of the light-duty chargers: the energy they deliver in a
     year as a share of what they would deliver at full power all year. Exact without
-    a charging profile; with one, the mean of the profile, and the annual floor is
-    `light_duty_utilisation_floor` of it."""
+    a charging profile; with one, the mean of the profile (see
+    `light_duty_charging_flexibility`)."""
 
-    light_duty_utilisation_floor: float = Field(default=0.98, gt=0, le=1)
-    """With a charging profile, the light-duty chargers deliver at least this share of
-    `light_duty_utilisation` over the year, not exactly all of it: the profile caps
-    every hour, so an exact annual value would force every hour to its cap."""
+    light_duty_charging_flexibility: float = Field(default=0.02, ge=0, lt=1)
+    """With a charging profile, the share of the year's light-duty charging the model
+    may move away from the profile. The profile caps every hour and the chargers must
+    deliver at least `1 - flexibility` of its mean over the year, so with 0 they
+    charge exactly on the profile, and with 0.02 they can leave up to 2% of the
+    profile's energy unused in some hours and charge it in any other (even another
+    season: the charger output balances over the year). The old module's 2% (an
+    annual floor of 0.98 times the utilisation) is the default."""
 
     medium_heavy_duty_utilisation: float = Field(default=0.2, gt=0, le=1)
     """Exact annual utilisation of the medium- and heavy-duty chargers (no hourly

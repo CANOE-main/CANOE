@@ -217,6 +217,16 @@ class TestTechnologyEntityValidation:
         with pytest.raises(ValueError, match="variable cost was set but has no values"):
             technology.validate()
 
+    def test_retirement_without_capacity(self):
+        technology = (
+            _technology()
+            .with_efficiency("IN", _efficiency([2020]))
+            .set_unlimited_capacity()
+            .set_retirable()
+        )
+        with pytest.raises(ValueError, match="retirement on a storage technology"):
+            technology.validate()
+
 
 FUELS = [CANOEFuel.Electricity, CANOEFuel.NaturalGas]
 

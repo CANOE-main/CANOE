@@ -202,7 +202,7 @@ class TestCosts:
 
 class TestChargers:
     def test_exact_utilisation_without_a_profile(self):
-        factors = charger_capacity_factors([ON], 0.25, 0.98, 0.3, with_profile=False)
+        factors = charger_capacity_factors([ON], 0.25, 0.02, 0.3, with_profile=False)
         assert [
             (row.infrastructure, row.operator, row.factor)
             for row in factors.itertuples()
@@ -210,6 +210,14 @@ class TestChargers:
             (Infrastructure.LightDutyChargers, OperatorCode.E, 0.25),
             (Infrastructure.MediumHeavyDutyChargers, OperatorCode.E, 0.3),
         ]
+
+    def test_no_flexibility_floors_at_the_profile_mean(self):
+        # Floor = the profile's mean: every hour has to charge at its cap
+        factors = charger_capacity_factors([ON], 0.25, 0.0, 0.3, with_profile=True)
+        light_duty = factors.loc[
+            factors["infrastructure"] == Infrastructure.LightDutyChargers
+        ].iloc[0]
+        assert (light_duty["operator"], light_duty["factor"]) == (OperatorCode.GE, 0.25)
 
     def test_profile_peak_above_capacity(self):
         load = pd.DataFrame(

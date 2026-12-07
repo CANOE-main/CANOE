@@ -13,27 +13,37 @@ from .technology_catalog import Infrastructure
 def charger_capacity_factors(
     provinces: list[CANOEProvince],
     light_duty_utilisation: float,
-    light_duty_utilisation_floor: float,
+    light_duty_charging_flexibility: float,
     medium_heavy_duty_utilisation: float,
     with_profile: bool,
 ) -> pd.DataFrame:
     """
     Annual capacity factor limits of the chargers (options `[chargers]`): exactly
     the medium/heavy-duty utilisation; for the light-duty chargers, exactly their
-    utilisation without a charging profile, and at least
-    `light_duty_utilisation_floor` of it with one. The profile caps every hour and
-    has the utilisation as its mean (see `charging_capacity_factors`), so an exact
-    annual value would force every hour to its cap.
+    utilisation without a charging profile, and at least `1 - flexibility` of it
+    with one.
+
+    How the profile pins charging: the profile caps every hour and has the
+    utilisation as its mean (see `charging_capacity_factors`). A floor equal to that
+    mean leaves no hour below its cap, so charging follows the profile exactly; a
+    floor `flexibility` below it lets the model leave that share of the profile's
+    energy unused in the hours it chooses and charge it in others. The floor only
+    means this while the profile's mean over the modelled time slices stays the
+    utilisation, which the representative periods step preserves for every
+    technology with an annual capacity factor limit.
 
     Returns columns `region`, `infrastructure`, `operator` and `factor`, the
     `capacity_factor` frame of `InfrastructureParameters`.
 
-    >>> factors = charger_capacity_factors([CANOEProvince.ONTARIO], 0.2, 0.98, 0.2, True)
+    >>> factors = charger_capacity_factors([CANOEProvince.ONTARIO], 0.2, 0.02, 0.2, True)
     >>> [(row.operator.value, round(row.factor, 3)) for row in factors.itertuples()]
     [('ge', 0.196), ('e', 0.2)]
     """
     light_duty = (
-        (OperatorCode.GE, light_duty_utilisation_floor * light_duty_utilisation)
+        (
+            OperatorCode.GE,
+            (1 - light_duty_charging_flexibility) * light_duty_utilisation,
+        )
         if with_profile
         else (OperatorCode.E, light_duty_utilisation)
     )

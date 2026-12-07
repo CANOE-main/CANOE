@@ -26,7 +26,7 @@ from canoe.canoe_objects.array_types import (
     RegionVintageArray,
     RegionVintagePeriodArray,
 )
-from canoe.canoe_objects.commodity import FuelCommodityEntity, PhysicalCommodityEntity
+from canoe.canoe_objects.commodity import AnnualCommodityEntity, FuelCommodityEntity
 from canoe.canoe_objects.demand import DemandEntity, DemandSeriesArray
 from canoe.canoe_objects.fuel_imports import declare_fuel_imports
 from canoe.canoe_objects.technology import TechnologyEntity
@@ -536,8 +536,9 @@ def build_infrastructure_technology(
     limits. Annual but for the light-duty chargers, which follow the charging
     profile, if any.
 
-    An existing technology has the existing vintages and is written in the regions
-    where it has existing capacity; a new technology has the model periods as
+    An existing technology has the existing vintages, can retire early and is
+    written in the regions where it has existing capacity; a new technology has the
+    model periods as
     vintages and an investment cost, and is written in the regions with an
     efficiency. Rows of `parameters` in other regions are ignored; None if no region
     is left.
@@ -619,6 +620,12 @@ def build_infrastructure_technology(
             sector=CANOESector.Transportation,
         )
         .set_annual(infrastructure.is_annual())
+        # Existing chargers can retire early: their annual capacity factor limits
+        # force them to deliver (they can't sit idle), so without retirement a fleet
+        # charging less than the existing chargers must deliver has no solution.
+        # Only the existing technologies: they take no investment, so retirement
+        # doesn't make building chargers look cheaper.
+        .set_retirable(technology.existing)
         .with_efficiency(
             infrastructure.input_commodity(),
             RegionVintageArray(regions, vintages).fill_from_df(
@@ -878,10 +885,14 @@ class TransportationEntities:
                 else CommodityTypeCode.A,
                 data_id=self.data_id,
             ).build(db_conn)
+        # Charger and H2 station outputs balance over the year: the vehicles take them
+        # flat across the year (annual technologies), while the light-duty chargers
+        # deliver on the charging profile (pinned by their capacity factors), so an
+        # hourly balance would force flat charging
         used = {c for t in self.technology_entities() for c in [*t.inputs, *t.outputs]}
         for infrastructure in Infrastructure:
             if infrastructure.output_commodity() in used:
-                PhysicalCommodityEntity(
+                AnnualCommodityEntity(
                     name=infrastructure.output_commodity(),
                     description=infrastructure.output_description(),
                     data_id=self.data_id,

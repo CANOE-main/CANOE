@@ -55,7 +55,7 @@ class TestDefaultConfig:
         assert not config.lifetimes.survival_curves
         assert config.chargers.charging_profile == "nhts"
         assert config.chargers.light_duty_utilisation == 0.2
-        assert config.chargers.light_duty_utilisation_floor == 0.98
+        assert config.chargers.light_duty_charging_flexibility == 0.02
         assert config.embodied_emissions is not None
         assert config.retail_price_equivalent is not None
         assert config.retail_price_equivalent.light_duty == 1.5
