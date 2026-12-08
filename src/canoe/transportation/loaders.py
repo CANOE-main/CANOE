@@ -654,6 +654,134 @@ def get_atb_vehicles(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     )
 
 
+def ceud_road_use(ceud: pd.DataFrame) -> pd.DataFrame:
+    """
+    Average distance travelled per vehicle and energy intensity of the bus classes
+    and motorcycles by province and year, from the CEUD tables 31 (bus distance), 32
+    (motorcycle distance and intensity) and 28 to 30 (bus intensity)
+    (`read_ceud_transportation`).
+
+    Returns columns `region` (`CANOEProvince`), `transport_class`, `series`
+    ("distance", km per vehicle and year, or "intensity", MJ per passenger-km), `year`
+    and `value`.
+
+    Raises
+    ------
+    ValueError
+        If a series is missing.
+    """
+    C = TransportClass
+    SERIES = {
+        (31, "Average Distance Travelled per Year (km)|School Buses"): (
+            C.SchoolBuses,
+            "distance",
+        ),
+        (31, "Average Distance Travelled per Year (km)|Urban Transit"): (
+            C.TransitBuses,
+            "distance",
+        ),
+        (31, "Average Distance Travelled per Year (km)|Inter-City Buses"): (
+            C.IntercityBuses,
+            "distance",
+        ),
+        (
+            32,
+            "Motorcycle Explanatory Variables|Average Distance Travelled per Year (km)",
+        ): (C.Motorcycles, "distance"),
+        (28, "School Buses|Energy Intensity (MJ/Pkm)"): (C.SchoolBuses, "intensity"),
+        (29, "Urban Transit|Energy Intensity (MJ/Pkm)"): (C.TransitBuses, "intensity"),
+        (30, "Inter-City Buses|Energy Intensity (MJ/Pkm)"): (
+            C.IntercityBuses,
+            "intensity",
+        ),
+        (32, "Motorcycle|Energy Intensity (MJ/Pkm)"): (C.Motorcycles, "intensity"),
+    }
+    provincial = ceud.loc[~ceud["is_aggregate"]]
+    keys = list(zip(provincial["table_id"], provincial["raw_series"]))
+    rows = provincial.loc[[k in SERIES for k in keys]]
+    missing = sorted(set(SERIES) - set(zip(rows["table_id"], rows["raw_series"])))
+    if missing:
+        raise ValueError(f"CEUD transportation: no distance or intensity in {missing}")
+    labels = [SERIES[k] for k in zip(rows["table_id"], rows["raw_series"])]
+    return pd.DataFrame(
+        {
+            "region": [CANOEProvince(code) for code in rows["region_code"]],
+            "transport_class": [c for c, _ in labels],
+            "series": [s for _, s in labels],
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].to_numpy(),
+        }
+    )
+
+
+def get_gcam_motorcycle_intensity(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Energy intensity of motorcycles over 250 cc in Canada, from the JGCRI GCAM
+    transportation data (UCD, cached as `gcam_ucd_transport`), by technology and
+    year (2005 to 2100, every five years).
+
+    Returns columns `technology` ("Liquids" or "BEV"), `year` and `value` (MJ per
+    vehicle-km).
+
+    Raises
+    ------
+    ValueError
+        If a technology has no intensity or the unit is not MJ/vkm.
+    """
+    logger.debug("Loading cached GCAM UCD transportation data")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "gcam_ucd_transport"))
+    rows = raw.loc[
+        (raw["UCD_region"] == "Canada")
+        & (raw["mode"] == "LDV_2W")
+        & (raw["size.class"] == "Motorcycle (>250cc)")
+        & (raw["variable"] == "intensity")
+        & raw["value"].notna()
+    ]
+    if set(rows["UCD_technology"]) != {"Liquids", "BEV"} or set(rows["unit"]) != {
+        "MJ/vkm"
+    }:
+        raise ValueError(
+            f"GCAM motorcycle intensity: technologies {set(rows['UCD_technology'])}, "
+            + f"units {set(rows['unit'])}"
+        )
+    return pd.DataFrame(
+        {
+            "technology": rows["UCD_technology"].to_numpy(),
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_regen_intercity_efficiency(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Intercity bus efficiency assumptions of EPRI US-REGEN v2025 (chart 4, cached as
+    `epri_regen`) by REGEN technology and year.
+
+    Returns columns `technology` (REGEN's key: "icev-dsl", "icev-mgs", "cngv", "bev",
+    "hfcv"), `year` and `value` (miles per gallon of diesel equivalent).
+
+    Raises
+    ------
+    ValueError
+        If the chart has no intercity bus rows or the unit is not mpg-e.
+    """
+    logger.debug("Loading cached EPRI US-REGEN charts")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "epri_regen"))
+    rows = raw.loc[(raw["chart_id"] == "chart4") & (raw["measure_key"] == "bus_int")]
+    if rows.empty or set(rows["unit"]) != {"mpg-e"}:
+        raise ValueError(
+            f"REGEN chart 4 intercity bus: {len(rows)} rows, units {set(rows['unit'])}"
+        )
+    return pd.DataFrame(
+        {
+            "technology": rows["technology_key"].to_numpy(),
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].astype(float).to_numpy(),
+        }
+    )
+
+
 def get_manual_offroad_efficiencies(
     cache_config: GoldConnectorConfig,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:

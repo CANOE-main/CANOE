@@ -5,7 +5,11 @@ from canoe.common import CANOEProvince
 from canoe.common.projections import DemandProjectionPoint
 from canoe.transportation import loaders
 from canoe.transportation.demand import projection_years
-from canoe.transportation.efficiencies import offroad_efficiencies
+from canoe.transportation.efficiencies import (
+    bus_atb_consumption,
+    offroad_efficiencies,
+    road_efficiencies,
+)
 from canoe.transportation.technology_catalog import (
     Powertrain,
     TransportClass,
@@ -184,3 +188,222 @@ class TestManualOffroadEfficiencies:
         monkeypatch.setattr(loaders, "cached_dataset_path", lambda cache, name: name)
         with pytest.raises(ValueError, match="unknown mystery"):
             loaders.get_manual_offroad_efficiencies(None)  # type: ignore[arg-type]
+
+
+TRANSIT = TransportClass.TransitBuses
+MOTO = TransportClass.Motorcycles
+
+
+def atb_rows(trajectory="Mid"):
+    """Class 3, 7 school and class 8 transit economies (mi/dge) in 2023 and 2030."""
+    economies = {
+        "Class 3 Medium School": {
+            "Diesel ICE Vehicle": 20.0,
+            "Battery Electric Vehicle": 60.0,
+        },
+        "Class 7 Medium School": {
+            "Diesel ICE Vehicle": 10.0,
+            "Battery Electric Vehicle": 30.0,
+        },
+        "Class 8 Transit Heavy": {
+            "Diesel ICE Vehicle": 8.0,
+            "Battery Electric Vehicle": 24.0,
+            "Hydrogen Fuel Cell Electric Vehicle": 12.0,
+        },
+    }
+    return pd.DataFrame(
+        [
+            (
+                trajectory,
+                year,
+                vehicle_class,
+                detail,
+                "Fuel Economy (mi/dge)",
+                value * scale,
+            )
+            for vehicle_class, details in economies.items()
+            for detail, value in details.items()
+            for year, scale in ((2023, 1.0), (2030, 2.0))
+        ],
+        columns=["trajectory", "year", "vehicle_class", "detail", "metric", "value"],
+    )
+
+
+def regen_rows():
+    return pd.DataFrame(
+        [
+            (technology, year, mpge)
+            for technology, values in {
+                "icev-dsl": (8.0, 10.0),
+                "bev": (16.0, 40.0),
+                "hfcv": (10.0, 10.0),
+            }.items()
+            for year, mpge in zip((2020, 2030), values)
+        ],
+        columns=["technology", "year", "value"],
+    )
+
+
+class TestBusConsumption:
+    def test_school_buses_average_both_atb_classes(self):
+
+        frame = bus_atb_consumption(atb_rows(), regen_rows(), "Mid")
+        school = frame.loc[
+            (frame["transport_class"] == TransportClass.SchoolBuses)
+            & (frame["year"] == 2023)
+        ].set_index("powertrain")["consumption"]
+        diesel_gallon = 38.59941622386618 * 3.785411784 / 1.609344
+        assert school[Powertrain.Diesel] == pytest.approx(
+            (diesel_gallon / 20 + diesel_gallon / 10) / 2
+        )
+        # Gasoline and natural gas buses take diesel's; the electric ones the
+        # electricity per gallon equivalent
+        assert school[Powertrain.Gasoline] == school[Powertrain.Diesel]
+        assert school[Powertrain.CompressedNaturalGas] == school[Powertrain.Diesel]
+        electric = 37945.66929133858 * 0.0036 / 1.609344
+        assert school[Powertrain.BatteryElectric] == pytest.approx(
+            (electric / 60 + electric / 30) / 2
+        )
+
+    def test_intercity_buses_take_the_transit_diesel_times_regen_ratio(self):
+
+        frame = bus_atb_consumption(atb_rows(), regen_rows(), "Mid")
+        intercity = frame.loc[
+            (frame["transport_class"] == TransportClass.IntercityBuses)
+        ]
+        transit = frame.loc[frame["transport_class"] == TRANSIT]
+
+        def value(rows, powertrain, year):
+            return rows.loc[
+                (rows["powertrain"] == powertrain) & (rows["year"] == year),
+                "consumption",
+            ].iloc[0]
+
+        # 2023 reads REGEN's 2020 (the last year at or before): BEV 16 mpg-e over diesel 8
+        assert value(intercity, Powertrain.BatteryElectric, 2023) == pytest.approx(
+            value(transit, Powertrain.Diesel, 2023) * 8.0 / 16.0
+        )
+        # 2030: 40 over 10
+        assert value(intercity, Powertrain.BatteryElectric, 2030) == pytest.approx(
+            value(transit, Powertrain.Diesel, 2030) * 10.0 / 40.0
+        )
+        assert value(intercity, Powertrain.Diesel, 2023) == value(
+            transit, Powertrain.Diesel, 2023
+        )
+
+    def test_missing_trajectory_gives_nothing(self):
+
+        frame = bus_atb_consumption(atb_rows(), regen_rows(), "Advanced")
+        assert frame.loc[frame["transport_class"] == TransportClass.SchoolBuses].empty
+
+
+def road_frames(intensity_2023=2.0, intensity_2022=4.0):
+    load = pd.DataFrame(
+        [
+            (ON, TRANSIT, 2022, 10.0),
+            (ON, TRANSIT, 2023, 12.0),
+            (ON, MOTO, 2022, 1.0),
+            (ON, MOTO, 2023, 1.0),
+        ],
+        columns=["region", "transport_class", "year", "load"],
+    )
+    intensity = pd.DataFrame(
+        [
+            (ON, TRANSIT, 2022, intensity_2022),
+            (ON, TRANSIT, 2023, intensity_2023),
+            (ON, MOTO, 2022, 1.5),
+            (ON, MOTO, 2023, 1.0),
+        ],
+        columns=["region", "transport_class", "year", "value"],
+    )
+    consumption = pd.DataFrame(
+        [
+            (TRANSIT, Powertrain.Diesel, 2023, 12.0),
+            (TRANSIT, Powertrain.Diesel, 2030, 10.0),
+        ],
+        columns=["transport_class", "powertrain", "year", "consumption"],
+    )
+    gcam = pd.DataFrame(
+        {
+            "technology": ["Liquids", "Liquids", "BEV", "BEV"],
+            "year": [2020, 2030, 2020, 2030],
+            "value": [2.0, 1.5, 1.0, 0.5],
+        }
+    )
+    return load, intensity, consumption, gcam
+
+
+def road_keys(*rows):
+    return pd.DataFrame(
+        [(ON, c, p, v) for c, p, v in rows],
+        columns=["region", "transport_class", "powertrain", "vintage"],
+    )
+
+
+def road(keys, existing=(2022,), reference_year=2023, base_year=2023, **kwargs):
+    load, intensity, consumption, gcam = road_frames(**kwargs)
+    return road_efficiencies(
+        keys,
+        load,
+        intensity,
+        consumption,
+        gcam,
+        list(existing),
+        reference_year,
+        base_year,
+        {2025: 2030},
+    )
+
+
+class TestRoadEfficiencies:
+    def test_new_bus_is_the_load_over_the_exact_atb_year(self):
+        # 2025 reads 2030: base-year load 12 over ATB 10 MJ/vkm
+        result = road(road_keys((TRANSIT, Powertrain.Diesel, 2025)))
+        assert result["efficiency"].tolist() == [pytest.approx(1.2)]
+
+    def test_existing_bus_is_indexed_to_the_ceud_history(self):
+        # Vintage 2022 holds 2023 only (reference year 2023): the base year, so the
+        # ATB value as it is: 12 / 12
+        result = road(
+            road_keys((TRANSIT, Powertrain.Diesel, 2022)), existing=(2021, 2022)
+        )
+        assert result["efficiency"].tolist() == [pytest.approx(1.0)]
+        # 2022 first: intensity twice as high, load 10/12: consumption 12 × 2 × 10/12
+        # = 20 for load 10 → 0.5
+        earlier = road(
+            road_keys((TRANSIT, Powertrain.Diesel, 2021)), existing=(2021, 2022)
+        )
+        assert earlier["efficiency"].tolist() == [pytest.approx(0.5)]
+
+    def test_motorcycle_is_the_inverse_of_the_ceud_intensity_indexed_by_gcam(self):
+        existing = road(
+            road_keys((MOTO, Powertrain.Gasoline, 2022)), existing=(2021, 2022)
+        )
+        assert existing["efficiency"].tolist() == [pytest.approx(1.0)]
+        # 2030: BEV at 2030 (0.5) over gasoline at the base year's 2020 (2.0)
+        new = road(road_keys((MOTO, Powertrain.BatteryElectric, 2025)))
+        assert new["efficiency"].tolist() == [pytest.approx(1 / (1.0 * 0.5 / 2.0))]
+
+    def test_plug_in_hybrid_buses_and_other_classes_are_left_out(self):
+        keys = road_keys(
+            (TRANSIT, Powertrain.DieselPlugInHybrid, 2025),
+            (TransportClass.Cars, Powertrain.Gasoline, 2025),
+            (TRANSIT, Powertrain.Diesel, 2025),
+        )
+        assert road(keys)["powertrain"].tolist() == [Powertrain.Diesel]
+
+    def test_missing_atb_year_is_an_error(self):
+        keys = road_keys((TRANSIT, Powertrain.Diesel, 2030))  # reads 2035
+        load, intensity, consumption, gcam = road_frames()
+        with pytest.raises(ValueError, match="ATB year 2035"):
+            road_efficiencies(
+                keys,
+                load,
+                intensity,
+                consumption,
+                gcam,
+                [2022],
+                2023,
+                2023,
+                {2030: 2035},
+            )
