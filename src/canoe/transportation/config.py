@@ -81,10 +81,13 @@ class LifetimesConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)  # pyright: ignore[reportUnannotatedClassAttribute]
 
-    survival_curves: bool = False
+    survival_curves: bool = True
     """Write the survival curves of cars, light trucks and trucks
-    (`lifetime_survival_curve`), with the existing stock as surviving cohorts;
-    otherwise each class has a fixed lifetime, the median of its curve."""
+    (`lifetime_survival_curve`): new vintages retire along their class's curve, and
+    each existing vintage is written as the vehicles installed in it, retiring along
+    the curve of its yearly cohorts. Otherwise each class has a fixed lifetime (the
+    median of its curve) and the existing stock is the vehicles still alive at the
+    first model period."""
 
     survival_source: SurvivalSource = "moves"
     """Source of the survival curves (and of the medians)."""

@@ -15,7 +15,12 @@ from loguru import logger
 
 from canoe.common import CANOEProvince, GoldConnectorConfig
 
-from .technology_catalog import Infrastructure, TransportClass, TransportDemand
+from .technology_catalog import (
+    Infrastructure,
+    Powertrain,
+    TransportClass,
+    TransportDemand,
+)
 
 
 def cached_dataset_path(cache_config: GoldConnectorConfig, dataset: str) -> Path:
@@ -347,5 +352,303 @@ def ceud_offroad_intensity(ceud: pd.DataFrame) -> pd.DataFrame:
             "demand": [TABLES[t] for t in rows["table_id"]],
             "year": rows["year"].astype(int).to_numpy(),
             "value": rows["value"].to_numpy(),
+        }
+    )
+
+
+def ceud_road_fleet(ceud: pd.DataFrame) -> pd.DataFrame:
+    """
+    Stock and sales of the road classes by province and year, from the CEUD
+    "explanatory" tables (`read_ceud_transportation`): 21 (cars: stock, sales), 37
+    (passenger and freight light trucks, medium and heavy trucks: stock, sales), 31
+    (school buses, urban transit, intercity buses: stock) and 32 (motorcycles:
+    stock).
+
+    Returns columns `region` (`CANOEProvince`), `transport_class`
+    (`TransportClass`), `series` ("stock" or "sales"), `year` and `value` (thousand
+    vehicles).
+
+    Raises
+    ------
+    ValueError
+        If a series is missing.
+    """
+    C = TransportClass
+    # (table, full row label) -> (class, series)
+    SERIES = {
+        (21, "Stock (thousands)|Cars"): (C.Cars, "stock"),
+        (21, "Sales (thousands)|Cars"): (C.Cars, "sales"),
+        **{
+            (37, f"{kind} (thousands)|{name}"): (transport_class, kind.lower())
+            for transport_class, name in [
+                (C.PassengerLightTrucks, "Passenger Light Trucks"),
+                (C.FreightLightTrucks, "Freight Light Trucks"),
+                (C.MediumTrucks, "Medium Trucks"),
+                (C.HeavyTrucks, "Heavy Trucks"),
+            ]
+            for kind in ("Stock", "Sales")
+        },
+        (31, "Stock (thousands)|School Buses"): (C.SchoolBuses, "stock"),
+        (31, "Stock (thousands)|Urban Transit"): (C.TransitBuses, "stock"),
+        (31, "Stock (thousands)|Inter-City Buses"): (C.IntercityBuses, "stock"),
+        (32, "Motorcycle Explanatory Variables|Stock (thousands)"): (
+            C.Motorcycles,
+            "stock",
+        ),
+    }
+    provincial = ceud.loc[~ceud["is_aggregate"]]
+    keys = list(zip(provincial["table_id"], provincial["raw_series"]))
+    rows = provincial.loc[[k in SERIES for k in keys]]
+    missing = sorted(set(SERIES) - set(zip(rows["table_id"], rows["raw_series"])))
+    if missing:
+        raise ValueError(f"CEUD transportation: no fleet row {missing}")
+    if set(rows["unit"]) != {"thousands"}:
+        raise ValueError(f"CEUD transportation fleet in {set(rows['unit'])}")
+    labels = [SERIES[k] for k in zip(rows["table_id"], rows["raw_series"])]
+    return pd.DataFrame(
+        {
+            "region": [CANOEProvince(code) for code in rows["region_code"]],
+            "transport_class": [c for c, _ in labels],
+            "series": [s for _, s in labels],
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].to_numpy(),
+        }
+    )
+
+
+def statcan_region(code: str) -> CANOEProvince | None:
+    """Province of a StatCan region code; None for Canada ("CAN")."""
+    return None if code == "CAN" else CANOEProvince(code)
+
+
+def get_new_registrations(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    New light-duty vehicle registrations by fuel, StatCan Tables 20-10-0021-01
+    (annual, 2011-2021, archived) and 20-10-0025-01 (quarterly, from 2017; cached as
+    `statcan_20100021` and `statcan_20100025`): the current table's years with all
+    four quarters (summed), and the archived table's years before the current table
+    starts. Provinces and Canada; the territories are left out. Suppressed cells are
+    NaN.
+
+    Returns columns `region` (`CANOEProvince`, None for Canada), `year`,
+    `vehicle_type` ("Passenger cars", "Pickup trucks", "Multi-purpose vehicles",
+    "Vans", ...), `fuel_type` ("Gasoline", "Diesel", "Battery electric", "Hybrid
+    electric", "Plug-in hybrid electric", "Other fuel types", ...) and `count`.
+    """
+    logger.debug("Loading cached StatCan new vehicle registrations")
+    regions = [*(p.short() for p in CANOEProvince), "CAN"]
+    keys = ["region_code", "year", "vehicle_type", "fuel_type"]
+    current = pd.read_parquet(cached_dataset_path(cache_config, "statcan_20100025"))
+    current = current.loc[current["region_code"].isin(regions)].assign(
+        year=lambda f: f["reference_period"].str[:4].astype(int)
+    )
+    quarters = current.groupby("year")["reference_period"].nunique()
+    current = current.loc[current["year"].isin(quarters.index[quarters == 4])]
+    current = current.groupby(keys, as_index=False)["scaled_value"].agg(
+        lambda values: values.sum(min_count=len(values))
+    )
+    archived = pd.read_parquet(cached_dataset_path(cache_config, "statcan_20100021"))
+    archived = archived.loc[archived["region_code"].isin(regions)].assign(
+        year=lambda f: f["reference_period"].astype(int)
+    )
+    archived = archived.loc[
+        archived["year"] < current["year"].min(), [*keys, "scaled_value"]
+    ]
+    rows = pd.concat([archived, current])
+    return pd.DataFrame(
+        {
+            "region": [statcan_region(code) for code in rows["region_code"]],
+            "year": rows["year"].to_numpy(),
+            "vehicle_type": rows["vehicle_type"].to_numpy(),
+            "fuel_type": rows["fuel_type"].to_numpy(),
+            "count": rows["scaled_value"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_vehicle_registrations(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Registered road vehicles (the stock) by weight class and fuel, StatCan Table
+    23-10-0308-01 (cached as `statcan_23100308`), 2017 on. Provinces and Canada;
+    the territories are left out. Suppressed cells are NaN.
+
+    Returns columns `region` (`CANOEProvince`, None for Canada), `year`,
+    `vehicle_type` (e.g. "Total, vehicles weighing 4,536 to 11,793 kilograms"),
+    `fuel_type` and `count`.
+    """
+    logger.debug("Loading cached StatCan vehicle registrations")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "statcan_23100308"))
+    rows = raw.loc[
+        raw["region_code"].isin([*(p.short() for p in CANOEProvince), "CAN"])
+    ]
+    return pd.DataFrame(
+        {
+            "region": [statcan_region(code) for code in rows["region_code"]],
+            "year": rows["reference_period"].astype(int).to_numpy(),
+            "vehicle_type": rows["vehicle_type"].to_numpy(),
+            "fuel_type": rows["fuel_type"].to_numpy(),
+            "count": rows["scaled_value"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_mto_model_years(
+    cache_config: GoldConnectorConfig, report_year: int
+) -> pd.DataFrame:
+    """
+    Ontario registered vehicles by class and model year, MTO vehicle population
+    Report 5 of `report_year` (cached as `ontario_mto_report_5`, descriptor "YEAR"):
+    the fit and active registrations (vehicles in use).
+
+    Returns columns `vehicle_class` (MTO's: "PASSENGER", "COMMERCIAL", "BUS",
+    "MOTORCYCLE", ...), `model_year` and `count`.
+
+    Raises
+    ------
+    ValueError
+        If the cache has no report of `report_year`.
+    """
+    logger.debug(f"Loading cached MTO Report 5 ({report_year})")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "ontario_mto_report_5"))
+    rows = raw.loc[
+        raw["source_member"].str.startswith(str(report_year))
+        & (raw["DESCRIPTOR"] == "YEAR")
+    ]
+    if rows.empty:
+        raise ValueError(f"No MTO Report 5 of {report_year} in the cache")
+    rows = rows.loc[rows["VALUE"].str.fullmatch(r"\d{4}")]
+    return pd.DataFrame(
+        {
+            "vehicle_class": rows["VEHICLE_CLASS"].to_numpy(),
+            "model_year": rows["VALUE"].astype(int).to_numpy(),
+            "count": rows["FIT_ACTIVE"].astype(float).to_numpy(),
+        }
+    )
+
+
+def ceud_bus_energy(ceud: pd.DataFrame) -> pd.DataFrame:
+    """
+    Energy use of the bus classes by fuel, province and year, from the CEUD tables
+    28 (school buses), 29 (urban transit) and 30 (intercity buses)
+    (`read_ceud_transportation`).
+
+    Returns columns `region` (`CANOEProvince`), `transport_class`, `year`, `fuel`
+    (CEUD's: "Motor Gasoline", "Ethanol", "Diesel Fuel Oil", "Biodiesel Fuel",
+    "Natural Gas", "Electricity", "Propane") and `value` (PJ).
+
+    Raises
+    ------
+    ValueError
+        If a table has no energy by source.
+    """
+    TABLES = {
+        (28, "School Buses"): TransportClass.SchoolBuses,
+        (29, "Urban Transit"): TransportClass.TransitBuses,
+        (30, "Inter-City Buses"): TransportClass.IntercityBuses,
+    }
+    prefix = "Energy Use by Energy Source (PJ)|"
+    provincial = ceud.loc[
+        ~ceud["is_aggregate"] & ceud["series_name"].str.startswith(prefix)
+    ]
+    keys = list(zip(provincial["table_id"], provincial["series_group"]))
+    rows = provincial.loc[[k in TABLES for k in keys]]
+    missing = sorted(set(TABLES) - set(zip(rows["table_id"], rows["series_group"])))
+    if missing:
+        raise ValueError(f"CEUD transportation: no bus energy by source in {missing}")
+    return pd.DataFrame(
+        {
+            "region": [CANOEProvince(code) for code in rows["region_code"]],
+            "transport_class": [
+                TABLES[k] for k in zip(rows["table_id"], rows["series_group"])
+            ],
+            "year": rows["year"].astype(int).to_numpy(),
+            "fuel": rows["series_name"].str.removeprefix(prefix).to_numpy(),
+            "value": rows["value"].to_numpy(),
+        }
+    )
+
+
+def ceud_offroad_fuel_energy(ceud: pd.DataFrame) -> pd.DataFrame:
+    """
+    Energy use of the existing off-road technologies by province and year, from
+    the CEUD tables (`read_ceud_transportation`): aviation turbo fuel of tables 14
+    and 15 (passenger and freight air; aviation gasoline, small piston aircraft, has
+    no technology), the totals of tables 17 and 18 (passenger and freight rail, all
+    diesel locomotives), and diesel fuel oil and heavy fuel oil of table 19 (marine).
+
+    Returns columns `region` (`CANOEProvince`), `transport_class`, `powertrain`,
+    `year` and `value` (PJ).
+
+    Raises
+    ------
+    ValueError
+        If a row is missing.
+    """
+    C, P = TransportClass, Powertrain
+    by_source = "Energy Use by Energy Source (PJ)"
+    SERIES = {
+        (14, f"Passenger Air|{by_source}|Aviation Turbo Fuel"): (
+            C.PassengerAir,
+            P.JetFuel,
+        ),
+        (15, f"Freight Air|{by_source}|Aviation Turbo Fuel"): (C.FreightAir, P.JetFuel),
+        (17, "Passenger Rail Transportation Energy Use1 (PJ)"): (
+            C.PassengerRail,
+            P.Diesel,
+        ),
+        (18, "Freight Rail Transportation Energy Use1 (PJ)"): (C.FreightRail, P.Diesel),
+        (19, f"Marine Freight|{by_source}|Diesel Fuel Oil"): (
+            C.FreightMarine,
+            P.MarineDieselOil,
+        ),
+        (19, f"Marine Freight|{by_source}|Heavy Fuel Oil"): (
+            C.FreightMarine,
+            P.HeavyFuelOil,
+        ),
+    }
+    provincial = ceud.loc[~ceud["is_aggregate"]]
+    keys = list(zip(provincial["table_id"], provincial["raw_series"]))
+    rows = provincial.loc[[k in SERIES for k in keys]]
+    missing = sorted(set(SERIES) - set(zip(rows["table_id"], rows["raw_series"])))
+    if missing:
+        raise ValueError(f"CEUD transportation: no off-road energy row {missing}")
+    labels = [SERIES[k] for k in zip(rows["table_id"], rows["raw_series"])]
+    return pd.DataFrame(
+        {
+            "region": [CANOEProvince(code) for code in rows["region_code"]],
+            "transport_class": [c for c, _ in labels],
+            "powertrain": [p for _, p in labels],
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].to_numpy(),
+        }
+    )
+
+
+def get_atb_vehicles(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    NREL Transportation Annual Technology Baseline 2024, vehicle outputs
+    (`vehicles.csv`, cached as `atb_transport_output_vehicles`): fuel economy,
+    prices and battery costs by class, powertrain, technology trajectory and year
+    (2023, 2025, 2030, ... 2050).
+
+    Returns columns `trajectory` ("Mid", "Advanced", "Conservative", "Constant"),
+    `year`, `weight_category`, `vehicle_class` (e.g. "Class 8 Transit Heavy"),
+    `powertrain`, `detail` (e.g. "Diesel ICE Vehicle"), `metric` (with units, e.g.
+    "Fuel Economy (mi/dge)") and `value`.
+    """
+    logger.debug("Loading cached NREL Transportation ATB vehicles")
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "atb_transport_output_vehicles")
+    )
+    return pd.DataFrame(
+        {
+            "trajectory": raw["scenario"].to_numpy(),
+            "year": raw["year"].astype(int).to_numpy(),
+            "weight_category": raw["vehicle_weight_category"].to_numpy(),
+            "vehicle_class": raw["vehicle_class"].to_numpy(),
+            "powertrain": raw["vehicle_powertrain"].to_numpy(),
+            "detail": raw["vehicle_detail"].to_numpy(),
+            "metric": raw["metric"].to_numpy(),
+            "value": raw["value"].astype(float).to_numpy(),
         }
     )

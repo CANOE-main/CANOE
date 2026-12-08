@@ -56,11 +56,12 @@ mto_vehicle_population = 2025  # Ontario MTO vehicle population reports
 # ----------------------------------------------------------
 #                       LIFETIMES
 # ----------------------------------------------------------
-# Cars, light trucks and trucks: survival curves (lifetime_survival_curve, the
-# existing stock as surviving cohorts) or, if false, a fixed lifetime per class (the
-# median of its curve). Other vehicles have fixed lifetimes.
+# Cars, light trucks and trucks: survival curves (lifetime_survival_curve; existing
+# vintages as installed vehicles retiring along their cohorts' curve) or, if false, a
+# fixed lifetime per class (the median of its curve; existing stock as the vehicles
+# alive at the first model period). Other vehicles have fixed lifetimes.
 [lifetimes]
-survival_curves = false
+survival_curves = true
 survival_source = "moves"        # "moves" (EPA MOVES6) or "nhtsa_nems"
 tail_survival_threshold = 0.005  # past the source curve, retire at its last rate until this survives
 # survival_curve_max_age = 40    # age at which none survive, if earlier than the tail

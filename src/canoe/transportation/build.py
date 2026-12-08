@@ -40,17 +40,35 @@ from .lifetimes import (
     vehicle_lifetimes,
 )
 from .loaders import (
+    ceud_bus_energy,
     ceud_offroad_energy,
+    ceud_offroad_fuel_energy,
     ceud_offroad_intensity,
     ceud_road_activity,
+    ceud_road_fleet,
+    get_atb_vehicles,
     get_bus_useful_life,
     get_manual_lifetimes,
     get_moves_survival_rates,
+    get_mto_model_years,
     get_nems_scrappage_rates,
+    get_new_registrations,
     get_nhtsa_survival,
+    get_vehicle_registrations,
     read_ceud_transportation,
 )
-from .stocks import without_negligible_capacity
+from .stocks import (
+    bus_powertrain_shares,
+    bus_relative_consumption,
+    bus_stock,
+    existing_road_stock,
+    motorcycle_stock,
+    mto_age_shares,
+    offroad_stock,
+    road_fuel_shares,
+    sales_cohorts,
+    without_negligible_capacity,
+)
 from .survival import class_survival_curves, survival_curves, survival_with_tail
 from .technology_catalog import (
     TransportDemand,
@@ -190,12 +208,95 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             ),
             manual_lifetimes,
         )
-        survival_curve = survival_curves(
-            curves if cfg.lifetimes.survival_curves else {},
-            vehicles,
+        # Existing stock of the sales classes: yearly sales cohorts scaled to the
+        # CEUD stock at the first model period, split by StatCan registrations
+        first_period = cfg.future_periods[0]
+        fleet = ceud_road_fleet(ceud)
+        cohorts = sales_cohorts(
+            fleet,
+            curves,
+            cfg.provinces,
+            first_year=int(fleet["year"].min()),
+            reference_year=first_period,
+            extrapolate=cfg.beyond_observed_years == "extrapolated",
+        )
+        road_shares = road_fuel_shares(
+            get_new_registrations(cfg.data_cache_config),
+            get_vehicle_registrations(cfg.data_cache_config),
+            sorted(cohorts["year"].unique()),
+            cfg.provinces,
+            {
+                province: None if source == "CA" else source
+                for province, source in cfg.proxies.fuel_shares.items()
+            },
+        )
+        road_stock, road_curves = existing_road_stock(
+            cohorts,
+            road_shares,
+            curves,
+            lifetime,
+            cfg.existing_periods,
+            first_period,
+            with_curves=cfg.lifetimes.survival_curves,
+        )
+        # Motorcycles and buses: the CEUD stock spread by Ontario's ages (MTO) and,
+        # for buses, by vehicle-km per powertrain; air, rail and marine: cohorts
+        # explaining their yearly service
+        extrapolate = cfg.beyond_observed_years == "extrapolated"
+        model_years = get_mto_model_years(
+            cfg.data_cache_config, cfg.source_years.mto_vehicle_population
+        )
+        report_year = cfg.source_years.mto_vehicle_population
+        motorcycles = motorcycle_stock(
+            fleet,
+            mto_age_shares(model_years, "MOTORCYCLE", report_year, first_period),
+            lifetime,
             cfg.provinces,
             cfg.existing_periods,
-            cfg.future_periods,
+            first_year=int(fleet["year"].min()),
+            reference_year=first_period,
+            extrapolate=extrapolate,
+        )
+        buses = bus_stock(
+            fleet,
+            mto_age_shares(model_years, "BUS", report_year, first_period),
+            bus_powertrain_shares(
+                ceud_bus_energy(ceud),
+                bus_relative_consumption(
+                    get_atb_vehicles(cfg.data_cache_config),
+                    cfg.atb_efficiency_trajectory,
+                    first_period,
+                ),
+            ),
+            lifetime,
+            cfg.provinces,
+            cfg.existing_periods,
+            reference_year=first_period,
+            extrapolate=extrapolate,
+        )
+        offroad = offroad_stock(
+            ceud_offroad_fuel_energy(ceud),
+            ceud_offroad_intensity(ceud),
+            lifetime,
+            cfg.provinces,
+            cfg.existing_periods,
+            reference_year=first_period,
+            extrapolate=extrapolate,
+        )
+        existing_stock = pd.concat([road_stock, motorcycles, buses, offroad])
+        # New vintages retire along their class's curve; existing ones along the
+        # curve of their cohorts
+        survival_curve = pd.concat(
+            [
+                survival_curves(
+                    curves if cfg.lifetimes.survival_curves else {},
+                    [t for t in vehicles if not t.existing],
+                    cfg.provinces,
+                    cfg.existing_periods,
+                    cfg.future_periods,
+                ),
+                road_curves,
+            ]
         )
         rpe = cfg.retail_price_equivalent
         vehicle_parameters = dummy_vehicle_parameters(
@@ -206,6 +307,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             cfg.future_periods,
             lifetime,
             survival_curve,
+            existing_stock,
             (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
             embodied_emissions=cfg.embodied_emissions is not None,
         )

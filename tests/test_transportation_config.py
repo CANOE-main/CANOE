@@ -52,7 +52,7 @@ class TestDefaultConfig:
         config = _config(base)
         assert config.source_years.ceud == 2023
         assert config.range_representation == RangeRepresentation.NewCapacityShares
-        assert not config.lifetimes.survival_curves
+        assert config.lifetimes.survival_curves
         assert config.chargers.charging_profile == "nhts"
         assert config.chargers.light_duty_utilisation == 0.2
         assert config.chargers.light_duty_charging_flexibility == 0.02

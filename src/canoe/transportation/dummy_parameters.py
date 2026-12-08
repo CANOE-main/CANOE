@@ -38,6 +38,7 @@ def dummy_vehicle_parameters(
     model_periods: list[int],
     lifetime: pd.DataFrame,
     survival_curve: pd.DataFrame,
+    existing_stock: pd.DataFrame,
     retail_price_equivalent: tuple[float, float] | None,
     embodied_emissions: bool,
 ) -> VehicleParameters:
@@ -45,8 +46,9 @@ def dummy_vehicle_parameters(
     Dummy parameters of `technologies`:
     - efficiency: 2 (electricity), 1.2 (hydrogen), 1 (plug-in hybrids), 0.6 (other
       fuels) per PJ, every vintage
-    - existing capacity, in the last existing vintage only: each existing powertrain
-      of a class serves an equal share of half the class's first-period demand
+    - existing capacity: `existing_stock` (real) for its classes, in its vintages;
+      for the other classes in the last existing vintage only, each existing
+      powertrain serving an equal share of half the class's first-period demand
     - capacity to activity of `road_capacity_to_activity` (road), capacity factor
       0.02 (road)
     - plug-in hybrids: 60% fuel, 40% electricity
@@ -63,6 +65,8 @@ def dummy_vehicle_parameters(
     params:
     - demands: projected, columns `region`, `period`, `demand`, `value`
     - lifetime, survival_curve: the frames of `VehicleParameters`, kept as they are
+    - existing_stock: the `existing_capacity` frame of the classes already computed
+      from data (see `stocks.existing_road_stock`)
     """
     embodied = {
         CANOEEmission.CO2: 10.0,
@@ -83,16 +87,23 @@ def dummy_vehicle_parameters(
         row.transport_class: row.capacity_to_activity for row in road_c2a.itertuples()
     }
     capacity_factor = 0.02
-    # Years until no vehicle of a vintage is left: the end of its class's survival
-    # curve (the same everywhere), else its lifetime
+    # Years until no vehicle of a vintage is left: the end of its survival curve,
+    # else its lifetime
     lifetimes = {
         (row.region, row.transport_class, row.powertrain): row.lifetime
         for row in lifetime.itertuples()
     }
     curve_end = {
-        transport_class: float(rows["age"].max())
-        for transport_class, rows in survival_curve.groupby("transport_class")
+        key: float(rows["age"].max())
+        for key, rows in survival_curve.groupby(
+            ["region", "transport_class", "powertrain", "vintage"]
+        )
     }
+    stocked = {
+        (row.region, row.transport_class, row.powertrain, row.vintage): row.capacity
+        for row in existing_stock.itertuples()
+    }
+    covered = set(existing_stock["transport_class"])
     not_atb = [TransportClass.Motorcycles, TransportClass.IntercityBuses]
 
     def efficiency(technology: VehicleTechnology) -> float:
@@ -112,21 +123,31 @@ def dummy_vehicle_parameters(
     }
 
     def existing_capacity(
-        region: CANOEProvince, technology: VehicleTechnology
+        region: CANOEProvince, technology: VehicleTechnology, vintage: int
     ) -> float:
         transport_class = technology.transport_class
+        if transport_class in covered:
+            return stocked[(region, transport_class, technology.powertrain, vintage)]
         share = 0.5 / len(transport_class.existing_powertrains())
         activity = first_demand[(region, transport_class.demand())] * share
         return activity / activity_per_capacity(transport_class)
 
-    def vintages(technology: VehicleTechnology) -> list[int]:
-        return [last_existing] if technology.existing else model_periods
+    def vintages(region: CANOEProvince, technology: VehicleTechnology) -> list[int]:
+        if not technology.existing:
+            return model_periods
+        if technology.transport_class not in covered:
+            return [last_existing]
+        return sorted(
+            v
+            for (r, c, p, v) in stocked
+            if (r, c, p) == (region, technology.transport_class, technology.powertrain)
+        )
 
     keys = [
         (region, t, vintage)
         for t in technologies
         for region in provinces
-        for vintage in vintages(t)
+        for vintage in vintages(region, t)
     ]
     columns = ["region", "transport_class", "powertrain", "vintage"]
 
@@ -161,7 +182,7 @@ def dummy_vehicle_parameters(
         ),
         existing_capacity=pd.DataFrame(
             [
-                (*row(r, t, v), existing_capacity(r, t))
+                (*row(r, t, v), existing_capacity(r, t, v))
                 for r, t, v in keys
                 if t.existing
             ],
@@ -201,7 +222,8 @@ def dummy_vehicle_parameters(
                 <= period
                 < v
                 + curve_end.get(
-                    t.transport_class, lifetimes[(r, t.transport_class, t.powertrain)]
+                    (r, t.transport_class, t.powertrain, v),
+                    lifetimes[(r, t.transport_class, t.powertrain)],
                 )
             ],
             columns=[*columns, "period", "cost"],

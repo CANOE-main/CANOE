@@ -26,7 +26,17 @@ from canoe.transportation.loaders import (
     ceud_offroad_intensity,
     ceud_road_activity,
 )
-from canoe.transportation.stocks import without_negligible_capacity
+from canoe.transportation.stocks import (
+    bus_powertrain_shares,
+    existing_road_stock,
+    existing_vintage,
+    keep_alive,
+    linear_cohorts,
+    road_fuel_shares,
+    sales_cohorts,
+    shares_of_year,
+    without_negligible_capacity,
+)
 from canoe.transportation.survival import (
     class_survival_curves,
     median_lifetime,
@@ -455,6 +465,226 @@ class TestCosts:
                 "cost": 100.0,
             }
         ]
+
+
+def _fleet(region: CANOEProvince, sales: float, stock: float) -> pd.DataFrame:
+    """Constant sales 2020-2023 and stock in 2023 of every sales class."""
+    classes = [
+        TransportClass.Cars,
+        TransportClass.PassengerLightTrucks,
+        TransportClass.FreightLightTrucks,
+        TransportClass.MediumTrucks,
+        TransportClass.HeavyTrucks,
+    ]
+    return pd.DataFrame(
+        [
+            (region, c, series, year, value)
+            for c in classes
+            for year in range(2020, 2024)
+            for series, value in (("sales", sales), ("stock", stock))
+        ],
+        columns=["region", "transport_class", "series", "year", "value"],
+    )
+
+
+def _halving_curves() -> dict[TransportClass, pd.Series]:
+    """Every class: half the vehicles left each year, none after 4 years."""
+    curve = pd.Series([1.0, 0.5, 0.25, 0.125, 0.0])
+    return {c: curve for c in TransportClass if c.has_survival_curve()}
+
+
+class TestExistingStock:
+    def test_vintage_holds_the_years_after_it(self):
+        periods = [2015, 2020, 2022, 2024]
+        assert [
+            existing_vintage(y, periods) for y in (2010, 2016, 2020, 2021, 2025)
+        ] == [
+            2015,
+            2015,
+            2015,
+            2020,
+            2024,
+        ]
+
+    def test_cohorts_scaled_to_the_stock(self):
+        # Sales 10/y 2020-2025 (2024-25 held), ages 5 to 0 in 2025: survivors are
+        # 10 × (0 + 0 + 0.125 + 0.25 + 0.5 + 1) = 18.75, scaled to the stock of 23
+        cohorts = sales_cohorts(
+            _fleet(ON, 10.0, 23.0), _halving_curves(), [ON], 2020, 2025, False
+        )
+        cars = cohorts.loc[cohorts["transport_class"] == TransportClass.Cars]
+        assert cars["survivors"].sum() == pytest.approx(23.0)
+        assert cars["acquisitions"].tolist() == pytest.approx([10 * 23 / 18.75] * 6)
+
+    def test_suppressed_years_take_the_nearest_data(self):
+        counts = pd.DataFrame(
+            {
+                "year": [2011, 2011, 2017, 2017, 2017],
+                "fuel_type": [
+                    "Gasoline",
+                    "Diesel",
+                    "Gasoline",
+                    "Diesel",
+                    "Battery electric",
+                ],
+                "count": [float("nan"), float("nan"), 80.0, 10.0, 10.0],
+            }
+        )
+        # 2014: inside the table (from 2011) but suppressed: the first data year
+        assert shares_of_year(
+            counts, 2014, ["Gasoline", "Diesel", "Battery electric"]
+        ) == {
+            "Battery electric": 0.1,
+            "Diesel": 0.1,
+            "Gasoline": 0.8,
+        }
+        # 2005: before the table: gasoline and diesel only
+        assert shares_of_year(
+            counts, 2005, ["Gasoline", "Diesel", "Battery electric"]
+        ) == {
+            "Diesel": pytest.approx(1 / 9),
+            "Gasoline": pytest.approx(8 / 9),
+        }
+
+    def _shares(self, medium_bev: float) -> pd.DataFrame:
+        new = pd.DataFrame(
+            [
+                (None, 2020, kind, fuel, count)
+                for kind in ("Passenger cars", "Pickup trucks")
+                for fuel, count in (
+                    ("Gasoline", 90.0),
+                    ("Battery electric", 10.0),
+                    ("Other fuel types", 5.0),
+                )
+            ],
+            columns=["region", "year", "vehicle_type", "fuel_type", "count"],
+        )
+        medium = "Total, vehicles weighing 4,536 to 11,793 kilograms"
+        stock = pd.DataFrame(
+            [
+                (ON, 2020, medium, "Gasoline", 40.0),
+                (ON, 2020, medium, "Diesel", 50.0),
+                (ON, 2020, medium, "Battery electric", medium_bev),
+            ],
+            columns=["region", "year", "vehicle_type", "fuel_type", "count"],
+        )
+        # Ontario takes Canada's (None) light-duty shares
+        return road_fuel_shares(new, stock, [2020], [ON], {ON: None})
+
+    def test_fuel_shares_by_class(self):
+        shares = self._shares(10.0)
+        by_class = shares.groupby("transport_class")["share"].sum()
+        assert by_class.round(9).to_dict() == {c: 1.0 for c in by_class.index}
+        # "Other fuel types" left out, the rest renormalised
+        cars = shares.loc[shares["transport_class"] == TransportClass.Cars]
+        assert dict(zip(cars["powertrain"], cars["share"])) == {
+            Powertrain.Gasoline: 0.9,
+            Powertrain.BatteryElectric: 0.1,
+        }
+        heavy = shares.loc[shares["transport_class"] == TransportClass.HeavyTrucks]
+        assert heavy["powertrain"].tolist() == [Powertrain.Diesel]
+
+    def test_suppressed_medium_trucks(self):
+        with pytest.raises(ValueError, match="suppressed"):
+            self._shares(float("nan"))
+
+    def _stock(self, with_curves: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
+        cohorts = sales_cohorts(
+            _fleet(ON, 10.0, 23.0), _halving_curves(), [ON], 2020, 2025, False
+        )
+        cohorts = cohorts.loc[cohorts["transport_class"] == TransportClass.Cars]
+        shares = pd.DataFrame(
+            {
+                "region": ON,
+                "transport_class": TransportClass.Cars,
+                "year": range(2020, 2026),
+                "powertrain": Powertrain.Gasoline,
+                "share": 1.0,
+            }
+        )
+        lifetime = pd.DataFrame(
+            {
+                "region": [ON],
+                "transport_class": [TransportClass.Cars],
+                "powertrain": [Powertrain.Gasoline],
+                "lifetime": [3.0],
+            }
+        )
+        return existing_road_stock(
+            cohorts,
+            shares,
+            _halving_curves(),
+            lifetime,
+            [2015, 2020, 2022, 2024],
+            2025,
+            with_curves,
+        )
+
+    def test_installed_capacity_with_curves(self):
+        stock, curves = self._stock(with_curves=True)
+        # 2020 → vintage 2015 (retired by 2025: left out); 2021-22 → 2020;
+        # 2023-24 → 2022; 2025 → 2024
+        assert stock["vintage"].tolist() == [2020, 2022, 2024]
+        factor = 23 / 18.75
+        assert stock["capacity"].tolist() == pytest.approx(
+            [20 * factor, 20 * factor, 10 * factor]
+        )
+        # The curve of vintage 2022 (2023 and 2024 sales): 1 at age 0, ends at 0;
+        # in 2025 (age 3) the 2023 cars are 2 years old, the 2024 ones 1
+        curve = curves.loc[curves["vintage"] == 2022, "fraction"].tolist()
+        assert curve[0] == 1.0 and curve[-1] == 0.0
+        assert curve[3] == pytest.approx((0.25 + 0.5) / 2)
+
+    def test_surviving_stock_without_curves(self):
+        stock, curves = self._stock(with_curves=False)
+        assert curves.empty
+        # Survivors add up to the stock. With a 3-year lifetime, cohorts built before
+        # 2023 or in a vintage before 2023 retire before 2025: only vintage 2024
+        # (the 2025 cohort) is left, holding the whole stock
+        assert stock["capacity"].sum() == pytest.approx(23.0)
+        assert set(stock["vintage"]) == {2024}
+
+
+class TestFixedLifetimeStock:
+    def test_linear_cohorts_retire_early_when_service_falls(self):
+        # 100, then 40: the first cohort (90 left at a 10-year lifetime) is scaled
+        # down to 40 and nothing is added
+        additions = linear_cohorts(pd.Series([100.0, 40.0], index=[2000, 2001]), 10)
+        assert additions.round(6).tolist() == [round(40 / 0.9, 6), 0.0]
+
+    def test_keep_alive_spreads_retired_cohorts(self):
+        cohorts = pd.DataFrame(
+            {
+                "tech": ["A", "A", "B"],
+                "year": [2000, 2020, 2000],
+                "vintage": [2000, 2020, 2000],
+                "lifetime": [10.0, 10.0, 10.0],
+                "capacity": [1.0, 3.0, 5.0],
+            }
+        )
+        kept, orphans = keep_alive(cohorts, ["tech"], 2025)
+        # A keeps its total (4) in its 2020 cohort; B has nothing alive
+        assert kept[["tech", "capacity"]].values.tolist() == [["A", 4.0]]
+        assert orphans.values.tolist() == [["B", 5.0]]
+
+    def test_bus_shares_by_vehicle_km(self):
+        energy = pd.DataFrame(
+            {
+                "region": ON,
+                "transport_class": TransportClass.TransitBuses,
+                "year": 2023,
+                "fuel": ["Diesel Fuel Oil", "Biodiesel Fuel", "Electricity", "Propane"],
+                "value": [8.0, 1.0, 1.0, 5.0],
+            }
+        )
+        # Electric buses use a third of the energy per km: 1 PJ is 3 diesel-PJ of
+        # km; propane has no technology and is left out
+        relative = {(TransportClass.TransitBuses, Powertrain.BatteryElectric): 1 / 3}
+        shares = bus_powertrain_shares(energy, relative)
+        assert dict(zip(shares["powertrain"], shares["share"].round(6))) == {
+            Powertrain.Diesel: 0.75,
+            Powertrain.BatteryElectric: 0.25,
+        }
 
 
 class TestChargers:
