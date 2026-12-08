@@ -873,3 +873,140 @@ def get_manual_offroad_efficiencies(
         ),
         pd.DataFrame(rates, columns=["transport_class", "powertrain", "rate"]),
     )
+
+
+def ceud_truck_use(ceud: pd.DataFrame) -> pd.DataFrame:
+    """
+    Average distance travelled per vehicle and on-road fuel consumption of medium and
+    heavy trucks by province and year, from CEUD table 37 (`read_ceud_transportation`).
+
+    Returns columns `region` (`CANOEProvince`), `transport_class`, `series`
+    ("distance", km per vehicle and year; "diesel" or "gasoline", litres of that fuel
+    per 100 km, average of the fleet), `year` and `value`. Heavy trucks have no
+    gasoline series.
+
+    Raises
+    ------
+    ValueError
+        If a series is missing.
+    """
+    C = TransportClass
+    CONSUMPTION = "On-Road Average Fuel Consumption (L/100 km)"
+    DISTANCE = "Average Distance Travelled per Year (km)"
+    SERIES = {
+        (37, f"{DISTANCE}|Medium Trucks"): (C.MediumTrucks, "distance"),
+        (37, f"{DISTANCE}|Heavy Trucks"): (C.HeavyTrucks, "distance"),
+        (37, f"Medium Truck {CONSUMPTION}|Diesel Fuel Oil"): (C.MediumTrucks, "diesel"),
+        (37, f"Medium Truck {CONSUMPTION}|Motor Gasoline"): (
+            C.MediumTrucks,
+            "gasoline",
+        ),
+        (37, f"Heavy Truck {CONSUMPTION}|Diesel Fuel Oil"): (C.HeavyTrucks, "diesel"),
+    }
+    provincial = ceud.loc[~ceud["is_aggregate"]]
+    keys = list(zip(provincial["table_id"], provincial["raw_series"]))
+    rows = provincial.loc[[k in SERIES for k in keys]]
+    missing = sorted(set(SERIES) - set(zip(rows["table_id"], rows["raw_series"])))
+    if missing:
+        raise ValueError(f"CEUD transportation: no truck series in {missing}")
+    labels = [SERIES[k] for k in zip(rows["table_id"], rows["raw_series"])]
+    return pd.DataFrame(
+        {
+            "region": [CANOEProvince(code) for code in rows["region_code"]],
+            "transport_class": [c for c, _ in labels],
+            "series": [s for _, s in labels],
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].to_numpy(),
+        }
+    )
+
+
+def get_mto_gvwr_counts(
+    cache_config: GoldConnectorConfig, report_year: int
+) -> pd.Series:
+    """
+    Ontario commercial vehicles by gross vehicle weight rating, MTO vehicle
+    population Report 4 of `report_year` (cached as `ontario_mto_report_4`): the fit
+    and active registrations of each weight band, grouped into the EPA GVWR classes by
+    the band's upper weight in lb (8,500 to 10,000 class 2b, to 14,000 class 3, to
+    16,000 class 4, to 19,500 class 5, to 26,000 class 6, to 33,000 class 7; lighter
+    and heavier vehicles are left out). Class 2b is returned as 2, the NREL ATB's
+    class for it.
+
+    Returns the counts of classes 2 to 7 (medium duty) indexed by class number.
+
+    Raises
+    ------
+    ValueError
+        If the cache has no report of `report_year`, or a class has no vehicles.
+    """
+    logger.debug(f"Loading cached MTO Report 4 ({report_year})")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "ontario_mto_report_4"))
+    rows = raw.loc[
+        (raw["report_year"] == report_year) & (raw["WEIGHT_CLASS"] == "COMMERCIAL")
+    ].dropna(subset=["KG_TO", "FIT_ACTIVE"])
+    if rows.empty:
+        raise ValueError(f"No MTO Report 4 of {report_year} in the cache")
+    pound = 2.20462262
+    upper_lb = rows["KG_TO"].astype(float) * pound
+    classes = pd.cut(upper_lb, [8500, 10000, 14000, 16000, 19500, 26000, 33000], labels=[2, 3, 4, 5, 6, 7])
+    medium = rows["FIT_ACTIVE"].astype(float).groupby(classes, observed=False).sum()
+    medium.index = medium.index.astype(int)
+    if (medium <= 0).any():
+        raise ValueError(f"MTO Report 4 of {report_year}: no vehicles in a GVWR class")
+    return medium
+
+
+def get_freight_trucking(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    For-hire truck shipments, StatCan Table 23-10-0142-01 (cached as
+    `statcan_23100142`, 2011-2017): one row per year, origin, destination and
+    commodity group with the shipments, weight (kg), distance (km, summed over the
+    shipments) and tonne-km. Rows with a missing or suppressed measure are left
+    out.
+
+    Returns columns `origin` and `destination` (`CANOEProvince`; None for the
+    territories), `year`, `commodity`, `shipments`, `weight`, `distance` and
+    `tonne_km`.
+    """
+    logger.debug("Loading cached StatCan for-hire truck shipments")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "statcan_23100142"))
+    trucks = raw.loc[raw["mode_of_transportation"] == "Truck (for-hire)"]
+    names = {
+        "Shipments": "shipments",
+        "Weight": "weight",
+        "Distance": "distance",
+        "Tonne-kilometres": "tonne_km",
+    }
+    trucks = trucks.loc[trucks["characteristics"].isin(names)]
+    wide = (
+        trucks.pivot(
+            index=[
+                "reference_period",
+                "geography_origin_of_shipments",
+                "geography_destination_of_shipments",
+                "origin_region_code",
+                "destination_region_code",
+                "commodity_group",
+            ],
+            columns="characteristics",
+            values="scaled_value",
+        )
+        .rename(columns=names)
+        .dropna()
+        .reset_index()
+    )
+    provinces = {p.short() for p in CANOEProvince}
+
+    def province(code: str) -> CANOEProvince | None:
+        return CANOEProvince(code) if code in provinces else None
+
+    return pd.DataFrame(
+        {
+            "origin": [province(c) for c in wide["origin_region_code"]],
+            "destination": [province(c) for c in wide["destination_region_code"]],
+            "year": wide["reference_period"].astype(int).to_numpy(),
+            "commodity": wide["commodity_group"].to_numpy(),
+            **{name: wide[name].to_numpy() for name in names.values()},
+        }
+    )

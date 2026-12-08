@@ -38,6 +38,9 @@ from .efficiencies import (
     road_efficiencies,
     road_efficiency_notes,
     road_load_factors,
+    truck_consumption_by_province,
+    truck_efficiencies,
+    truck_efficiency_notes,
     with_rows_replaced,
 )
 from .entities import (
@@ -62,12 +65,15 @@ from .loaders import (
     ceud_road_activity,
     ceud_road_fleet,
     ceud_road_use,
+    ceud_truck_use,
     get_atb_vehicles,
     get_bus_useful_life,
+    get_freight_trucking,
     get_gcam_motorcycle_intensity,
     get_manual_lifetimes,
     get_manual_offroad_efficiencies,
     get_moves_survival_rates,
+    get_mto_gvwr_counts,
     get_mto_model_years,
     get_nems_scrappage_rates,
     get_new_registrations,
@@ -384,16 +390,42 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             model_projection_years,
         )
         road_use = ceud_road_use(ceud)
+        truck_use = ceud_truck_use(ceud)
+        load = road_load_factors(
+            road_activity,
+            fleet.loc[fleet["series"] == "stock"],
+            pd.concat(
+                [
+                    road_use.loc[road_use["series"] == "distance"],
+                    truck_use.loc[truck_use["series"] == "distance"],
+                ]
+            ),
+        )
+        atb = get_atb_vehicles(cfg.data_cache_config)
+        truck_efficiency = truck_efficiencies(
+            dummy_efficiency[efficiency_keys],
+            load,
+            truck_use.loc[truck_use["series"] != "distance"],
+            truck_consumption_by_province(
+                atb,
+                cfg.atb_efficiency_trajectory,
+                get_mto_gvwr_counts(
+                    cfg.data_cache_config, cfg.source_years.mto_vehicle_population
+                ),
+                get_freight_trucking(cfg.data_cache_config),
+                cfg.provinces,
+            ),
+            cfg.existing_periods,
+            first_period,
+            base_year,
+            model_projection_years,
+        )
         road_efficiency = road_efficiencies(
             dummy_efficiency[efficiency_keys],
-            road_load_factors(
-                road_activity,
-                fleet.loc[fleet["series"] == "stock"],
-                road_use.loc[road_use["series"] == "distance"],
-            ),
+            load,
             road_use.loc[road_use["series"] == "intensity"],
             bus_atb_consumption(
-                get_atb_vehicles(cfg.data_cache_config),
+                atb,
                 get_regen_intercity_efficiency(cfg.data_cache_config),
                 cfg.atb_efficiency_trajectory,
             ),
@@ -404,8 +436,12 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             model_projection_years,
         )
         efficiency = with_rows_replaced(
-            with_rows_replaced(dummy_efficiency, offroad_efficiency, efficiency_keys),
-            road_efficiency,
+            with_rows_replaced(
+                with_rows_replaced(dummy_efficiency, offroad_efficiency, efficiency_keys),
+                road_efficiency,
+                efficiency_keys,
+            ),
+            truck_efficiency,
             efficiency_keys,
         )
         # Overwrite the dummy's tables and placeholder notes with the real ones (each
@@ -416,6 +452,8 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             efficiency_notes=offroad_efficiency_notes(base_year)
             + "; "
             + road_efficiency_notes(base_year)
+            + "; "
+            + truck_efficiency_notes(base_year)
             + "; other road vehicles: "
             + dummy_notes(),
             existing_capacity=without_negligible_capacity(

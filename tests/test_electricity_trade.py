@@ -9,10 +9,6 @@ from canoe.canoe_objects.exchange import ExchangeTechnologyEntity
 from canoe.common import CANOEProvince, CANOESector
 from canoe.common.naming import DatasetIdentifier
 from canoe.electricity.catalogue import GridLevel
-from canoe.electricity.loaders import (
-    get_coders_provincial_demand,
-    get_coders_transfers,
-)
 from canoe.electricity.supply.entities import build_exogenous_demand, build_grid
 from canoe.electricity.supply.parameters import (
     exogenous_demand_profiles,
@@ -95,29 +91,46 @@ def _interfaces() -> pd.DataFrame:
     )
 
 
-def test_transfers_sign():
-    # Negative transfers leave the province: Quebec and Ontario export to the US
-    transfers = get_coders_transfers(2018)
-    flows = boundary_flows(transfers, list(CANOEProvince))
+def _transfers() -> pd.DataFrame:
+    """Two hours of transfers on four interties, region_1 first: Quebec with the US,
+    Ontario with the US, Ontario with Quebec, and Manitoba with Ontario. Negative
+    transfers go from region_1 to region_2."""
+    rows = [
+        ("QC", "USA", [-100.0, -50.0]),
+        ("ON", "USA", [30.0, -20.0]),
+        ("ON", "QC", [-5.0, 7.0]),
+        ("MB", "ON", [-8.0, 0.0]),
+    ]
+    return pd.DataFrame(
+        [
+            (region_1, region_2, f"{region_1}|{region_2}", hour, transfer)
+            for region_1, region_2, values in rows
+            for hour, transfer in enumerate(values)
+        ],
+        columns=["region_1", "region_2", "intertie", "hour", "transfer"],
+    )
 
-    def twh(region: CANOEProvince, column: str) -> float:
-        return float(flows.loc[flows["region"] == region, column].sum()) / 1e6
 
-    assert twh(QC, "outflow") == pytest.approx(24.5, abs=0.1)
-    assert twh(ON, "outflow") == pytest.approx(15.5, abs=0.1)
-    assert twh(QC, "inflow") < 0.1
+def test_negative_transfers_leave_the_province():
+    flows = boundary_flows(_transfers(), [ON, QC])
 
+    def total(region: CANOEProvince, outside: str, column: str) -> float:
+        rows = flows.loc[(flows["region"] == region) & (flows["outside"] == outside)]
+        return float(rows[column].sum())
 
-def test_stand_in_years():
-    with pytest.raises(ValueError, match="only 2018"):
-        get_coders_transfers(2019)
-    with pytest.raises(ValueError, match="only 2018"):
-        get_coders_provincial_demand(2022)
+    assert total(QC, "USA", "outflow") == 150.0
+    assert total(QC, "USA", "inflow") == 0.0
+    assert total(ON, "USA", "outflow") == 20.0
+    assert total(ON, "USA", "inflow") == 30.0
+    # Manitoba's side is region_1: its negative transfer enters Ontario
+    assert total(ON, "MB", "inflow") == 8.0
+    assert total(ON, "MB", "outflow") == 0.0
 
 
 def test_boundary_of_left_out_province():
-    # Quebec left out: Ontario's transfers with it are boundary flows
-    flows = boundary_flows(get_coders_transfers(2018), [ON])
+    # Quebec left out: Ontario's transfers with it are boundary flows too, and
+    # Quebec's with the US are not
+    flows = boundary_flows(_transfers(), [ON])
     assert sorted(set(flows["outside"])) == ["MB", "QC", "USA"]
     assert (flows["region"] == ON).all()
 

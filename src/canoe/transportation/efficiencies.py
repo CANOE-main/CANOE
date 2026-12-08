@@ -7,10 +7,14 @@ passenger-km or tonne-km per PJ).
 - School, transit and intercity buses and motorcycles: the load per vehicle-km over
   the energy per vehicle-km of the NREL ATB (buses) or GCAM (motorcycles), indexed to
   the CEUD history (`road_efficiencies`).
+- Medium and heavy trucks: the load over the CEUD fleet consumption, indexed to the
+  NREL ATB for the other powertrains and for new vehicles (`truck_efficiencies`).
 """
 
 import numpy as np
 import pandas as pd
+
+from canoe.common import CANOEProvince
 
 from .stocks import existing_vintage
 from .technology_catalog import Powertrain, TransportClass
@@ -285,6 +289,27 @@ def road_load_factors(
     return joined[[*keys, "load"]]
 
 
+def atb_energy_per_km(miles_per_gallon_equivalent: float, battery_electric: bool) -> float:
+    """
+    Energy per vehicle-km (MJ) of an NREL ATB fuel economy in miles per diesel gallon
+    equivalent: the HHV of a gallon of diesel (GREET: 38.6 MJ per litre) for
+    combustion and fuel cell powertrains, the ATB's 37.95 kWh per gallon equivalent
+    for battery-electric ones.
+
+    >>> round(atb_energy_per_km(10.0, False), 2)
+    9.08
+    >>> round(atb_energy_per_km(10.0, True), 2)
+    8.49
+    """
+    diesel_hhv_per_gallon = 38.59941622386618 * 3.785411784  # MJ
+    electric_per_gallon_equivalent = 37945.66929133858 * 0.0036  # MJ
+    mile = 1.609344
+    per_gallon = (
+        electric_per_gallon_equivalent if battery_electric else diesel_hhv_per_gallon
+    )
+    return per_gallon / miles_per_gallon_equivalent / mile
+
+
 def bus_atb_consumption(
     atb: pd.DataFrame, regen: pd.DataFrame, trajectory: str
 ) -> pd.DataFrame:
@@ -317,9 +342,6 @@ def bus_atb_consumption(
     ValueError
         If a class lacks a powertrain in a year the others have.
     """
-    diesel_hhv_per_gallon = 38.59941622386618 * 3.785411784  # MJ, GREET HHV
-    electric_per_gallon_equivalent = 37945.66929133858 * 0.0036  # MJ per dge
-    mile = 1.609344
     classes = {
         TransportClass.SchoolBuses: ["Class 3 Medium School", "Class 7 Medium School"],
         TransportClass.TransitBuses: ["Class 8 Transit Heavy"],
@@ -349,13 +371,7 @@ def bus_atb_consumption(
                     f"ATB {trajectory} {year}: {detail} lacks some of {atb_classes}"
                 )
             energy = [
-                (
-                    electric_per_gallon_equivalent
-                    if detail == "Battery Electric Vehicle"
-                    else diesel_hhv_per_gallon
-                )
-                / value
-                / mile
+                atb_energy_per_km(value, detail == "Battery Electric Vehicle")
                 for value in group["value"]
             ]
             rows.extend(
@@ -602,6 +618,334 @@ def road_efficiencies(
             else bus_year(
                 region_load,
                 region_intensity,
+                atb,
+                row.transport_class,
+                row.powertrain,
+                y,
+                base_year,
+                new=not existing,
+            )
+            for y in years
+        ]
+        efficiencies.append(
+            float(np.mean([p[0] for p in pairs]) / np.mean([p[1] for p in pairs]))
+        )
+    return wanted.assign(efficiency=efficiencies).reset_index(drop=True)
+
+
+def medium_truck_weights(counts: pd.Series, atb_classes: list[str]) -> dict[str, float]:
+    """
+    Weight of each NREL ATB medium-duty class in the medium truck: the share of
+    each GVWR class in the registered fleet, split equally between the freight
+    vocations the ATB has for that class (school, transit and refuse trucks are not
+    freight).
+
+    params:
+    - counts: vehicles by GVWR class number (see `loaders.get_mto_gvwr_counts`)
+    - atb_classes: the ATB's vehicle classes, e.g. "Class 4 Medium Box"
+
+    >>> weights = medium_truck_weights(
+    ...     pd.Series({3: 3.0, 4: 1.0}),
+    ...     ["Class 3 Medium Van", "Class 3 Medium School", "Class 4 Medium Box", "Class 4 Medium Service"],
+    ... )
+    >>> weights
+    {'Class 3 Medium Van': 0.75, 'Class 4 Medium Box': 0.125, 'Class 4 Medium Service': 0.125}
+
+    Raises
+    ------
+    ValueError
+        If a GVWR class has no freight class in the ATB.
+    """
+    excluded = ("School", "Transit", "Refuse")
+    weights: dict[str, float] = {}
+    for gvwr, count in counts.items():
+        labels = sorted(
+            c
+            for c in set(atb_classes)
+            if c.startswith(f"Class {gvwr} ") and not any(e in c for e in excluded)
+        )
+        if not labels:
+            raise ValueError(f"The ATB has no freight vehicle of class {gvwr}")
+        share = float(count) / float(counts.sum())
+        weights.update({c: share / len(labels) for c in labels})
+    return weights
+
+
+def haul_shares(
+    freight: pd.DataFrame, provinces: list[CANOEProvince]
+) -> dict[CANOEProvince, dict[str, float]]:
+    """
+    Share of the tonne-km of heavy for-hire trucks in each province that is regional
+    and long haul. A shipment group (year, origin, destination, commodity) counts for a
+    province if it starts or ends there. Its trucks are heavy if the mean shipment
+    weight plus a 13 t truck (the average class 8 truck of the Autonomie TEA) reaches
+    14,970 kg, and regional if the mean shipment distance is up to 350 miles (halfway
+    between the regional and long-haul ranges of that study).
+
+    params:
+    - freight: see `loaders.get_freight_trucking`
+
+    Returns {province: {"regional": share, "long_haul": share}}.
+
+    Raises
+    ------
+    ValueError
+        If a province has no heavy tonne-km of one of the hauls.
+    """
+    groups = freight.loc[freight["shipments"] > 0]
+    heavy = groups.loc[groups["weight"] / groups["shipments"] + 13000 >= 14970]
+    regional = heavy["distance"] / heavy["shipments"] <= 350 * 1.609344
+    shares: dict[CANOEProvince, dict[str, float]] = {}
+    for province in provinces:
+        mine = (heavy["origin"] == province) | (heavy["destination"] == province)
+        tonne_km = {
+            "regional": float(heavy.loc[mine & regional, "tonne_km"].sum()),
+            "long_haul": float(heavy.loc[mine & ~regional, "tonne_km"].sum()),
+        }
+        if min(tonne_km.values()) <= 0:
+            raise ValueError(f"No regional and long-haul heavy trucking in {province.short()}")
+        total = sum(tonne_km.values())
+        shares[province] = {haul: value / total for haul, value in tonne_km.items()}
+    return shares
+
+
+def heavy_truck_weights(shares: dict[str, float]) -> dict[str, float]:
+    """
+    Weight of each NREL ATB class 8 vocation in the heavy truck: the regional share
+    split equally between the beverage, drayage and regional day cabs, the long-haul
+    share to the sleeper cab.
+
+    >>> heavy_truck_weights({"regional": 0.75, "long_haul": 0.25})
+    {'Class 8 Beverage DayCab': 0.25, 'Class 8 Drayage DayCab': 0.25, 'Class 8 Regional DayCab': 0.25, 'Class 8 Longhaul Sleeper': 0.25}
+    """
+    regional = [
+        "Class 8 Beverage DayCab",
+        "Class 8 Drayage DayCab",
+        "Class 8 Regional DayCab",
+    ]
+    weights = {c: shares["regional"] / len(regional) for c in regional}
+    weights["Class 8 Longhaul Sleeper"] = shares["long_haul"]
+    return weights
+
+
+def truck_atb_consumption(
+    atb: pd.DataFrame, trajectory: str, weights: dict[str, float]
+) -> dict[tuple[Powertrain, int], float]:
+    """
+    Energy per vehicle-km (MJ) of each truck powertrain in each ATB year: the mean
+    over the ATB classes of `weights` (summing to 1), as `atb_energy_per_km` converts
+    each. The ATB has no gasoline truck, which takes diesel's consumption (as the
+    previous module); plug-in hybrids come with the plug-in hybrid card and are not
+    returned.
+
+    Raises
+    ------
+    ValueError
+        If a class lacks a powertrain in a year the others have.
+    """
+    details = {
+        "Diesel ICE Vehicle": [Powertrain.Diesel, Powertrain.Gasoline],
+        "Diesel Parallel Hybrid Electric Vehicle": [Powertrain.DieselHybrid],
+        "Battery Electric Vehicle": [Powertrain.BatteryElectric],
+        "Hydrogen Fuel Cell Electric Vehicle": [Powertrain.FuelCell],
+        "Hydrogen Fuel Cell Hybrid Electric Vehicle": [Powertrain.FuelCellHybrid],
+    }
+    economy = atb.loc[
+        (atb["trajectory"] == trajectory)
+        & (atb["metric"] == "Fuel Economy (mi/dge)")
+        & atb["detail"].isin(list(details))
+        & atb["vehicle_class"].isin(list(weights))
+    ]
+    consumption: dict[tuple[Powertrain, int], float] = {}
+    for (detail, year), group in economy.groupby(["detail", "year"]):
+        if sorted(group["vehicle_class"]) != sorted(weights):
+            raise ValueError(f"ATB {trajectory} {year}: {detail} lacks some of {sorted(weights)}")
+        energy = sum(
+            weights[row.vehicle_class]
+            * atb_energy_per_km(row.value, detail == "Battery Electric Vehicle")
+            for row in group.itertuples()
+        )
+        for powertrain in details[str(detail)]:
+            consumption[(powertrain, int(year))] = float(energy)
+    return consumption
+
+
+def truck_efficiency_notes(ceud_year: int) -> str:
+    """Note of the truck efficiency rows."""
+    return (
+        f"Trucks: load factor ({ceud_year} NRCan CEUD tonne-km per vehicle-km) over "
+        + "the CEUD on-road fleet consumption (gasoline and diesel; other powertrains "
+        + "and new vehicles indexed to the NREL ATB 2024, classes weighted by Ontario "
+        + "MTO GVWR counts, heavy ones by StatCan haul tonne-km); existing vintages "
+        + "average the years they hold"
+    )
+
+
+def truck_consumption_by_province(
+    atb: pd.DataFrame,
+    trajectory: str,
+    medium_counts: pd.Series,
+    freight: pd.DataFrame,
+    provinces: list[CANOEProvince],
+) -> dict[tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]]:
+    """
+    ATB consumption of each class of truck in each province (`truck_atb_consumption`):
+    medium trucks weighted by the GVWR classes of `medium_counts` (Ontario's
+    registered fleet, for every province), heavy ones by the province's regional and
+    long-haul tonne-km (`haul_shares`).
+    """
+    medium = truck_atb_consumption(
+        atb,
+        trajectory,
+        medium_truck_weights(medium_counts, list(atb["vehicle_class"].unique())),
+    )
+    shares = haul_shares(freight, provinces)
+    result: dict[
+        tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]
+    ] = {}
+    for province in provinces:
+        result[(province, TransportClass.MediumTrucks)] = medium
+        result[(province, TransportClass.HeavyTrucks)] = truck_atb_consumption(
+            atb, trajectory, heavy_truck_weights(shares[province])
+        )
+    return result
+
+
+def truck_year(
+    load: dict[tuple[TransportClass, int], float],
+    fuel_use: dict[tuple[TransportClass, str, int], float],
+    consumption: dict[tuple[TransportClass, Powertrain, int], float],
+    transport_class: TransportClass,
+    powertrain: Powertrain,
+    year: int,
+    base_year: int,
+    new: bool,
+) -> tuple[float, float]:
+    """
+    Load (tonnes per vehicle-km, the tonne-km over the vehicle-km) and energy per
+    vehicle-km (MJ) of a truck powertrain in `year`, for one province:
+
+    - The fleet's CEUD on-road consumption of the year (of `base_year` after it) of
+      its fuel: gasoline and diesel for medium trucks, diesel for heavy ones, at
+      their HHV (GREET: 33.6 and 38.6 MJ per litre).
+    - Other powertrains take diesel's, times their ATB consumption relative to
+      diesel's in `base_year`.
+    - A new vehicle after `base_year` gets that of `base_year` times its ATB
+      consumption of `year` relative to its own in `base_year` (exact ATB years, no
+      interpolation).
+    - A year's load is the CEUD's, `base_year`'s after it.
+
+    params:
+    - load: by class and year (`road_load_factors`)
+    - fuel_use: litres per 100 km by class, fuel ("diesel", "gasoline") and year
+      (`loaders.ceud_truck_use`)
+    - consumption: by class, powertrain and year (`truck_atb_consumption`)
+
+    Raises
+    ------
+    ValueError
+        If a CEUD or ATB value is missing.
+    """
+    hhv = {"diesel": 38.59941622386618, "gasoline": 33.568202923012876}  # MJ per litre
+    year_used = min(year, base_year)
+    fuel = (
+        "gasoline"
+        if powertrain == Powertrain.Gasoline and transport_class == TransportClass.MediumTrucks
+        else "diesel"
+    )
+    own = Powertrain.Gasoline if fuel == "gasoline" else Powertrain.Diesel
+    try:
+        energy = fuel_use[(transport_class, fuel, year_used)] * hhv[fuel] / 100
+        if powertrain != own:
+            energy *= (
+                consumption[(transport_class, powertrain, base_year)]
+                / consumption[(transport_class, own, base_year)]
+            )
+        if new and year > base_year:
+            energy *= (
+                consumption[(transport_class, powertrain, year)]
+                / consumption[(transport_class, powertrain, base_year)]
+            )
+        load_used = load[(transport_class, year_used)]
+    except KeyError as error:
+        raise ValueError(
+            f"No CEUD or ATB value for {transport_class.value} {powertrain.value} "
+            + f"in {year}: {error}"
+        ) from error
+    return load_used, energy
+
+
+def truck_efficiencies(
+    keys: pd.DataFrame,
+    load: pd.DataFrame,
+    fuel_use: pd.DataFrame,
+    consumption: dict[tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]],
+    existing_periods: list[int],
+    reference_year: int,
+    base_year: int,
+    projection_years: dict[int, int],
+) -> pd.DataFrame:
+    """
+    Efficiency of the medium and heavy truck technologies: the load over the energy
+    per vehicle-km, as `truck_year` gives them for each year of the vintage (see
+    `vintage_years`), the mean load over the mean energy. A tonne-km per MJ is a
+    billion tonne-km per PJ.
+
+    Plug-in hybrid trucks are left out (they come with the plug-in hybrid card); any
+    other technology of these classes needs a value.
+
+    params:
+    - keys: columns `region`, `transport_class`, `powertrain` and `vintage`; other
+      classes are ignored
+    - load: see `road_load_factors`
+    - fuel_use: see `loaders.ceud_truck_use` ("diesel" and "gasoline" rows)
+    - consumption: the ATB consumption of each province and class
+      (`truck_atb_consumption`, with the province's class weights)
+
+    Returns the kept rows of `keys` with an `efficiency` column.
+
+    Raises
+    ------
+    ValueError
+        If a technology lacks a value, or a vintage holds no year with data.
+    """
+    classes = [TransportClass.MediumTrucks, TransportClass.HeavyTrucks]
+    wanted = keys.loc[
+        [
+            c in classes and p != Powertrain.DieselPlugInHybrid
+            for c, p in zip(keys["transport_class"], keys["powertrain"])
+        ]
+    ]
+    loads = {
+        region: {(r.transport_class, r.year): r.load for r in rows.itertuples()}
+        for region, rows in load.groupby("region")
+    }
+    fuels = {
+        region: {(r.transport_class, r.series, r.year): r.value for r in rows.itertuples()}
+        for region, rows in fuel_use.groupby("region")
+    }
+    efficiencies: list[float] = []
+    for row in wanted.itertuples():
+        region_load = loads.get(row.region, {})
+        first_year = min(
+            (y for c, y in region_load if c == row.transport_class), default=0
+        )
+        years, existing = vintage_years(
+            row.vintage, existing_periods, first_year, reference_year, projection_years
+        )
+        if not years or first_year == 0:
+            raise ValueError(
+                f"{row.transport_class.value} vintage {row.vintage} in "
+                + f"{row.region.short()} holds no year with data"
+            )
+        atb = {
+            (row.transport_class, p, y): v
+            for (p, y), v in consumption[(row.region, row.transport_class)].items()
+        }
+        pairs = [
+            truck_year(
+                region_load,
+                fuels.get(row.region, {}),
                 atb,
                 row.transport_class,
                 row.powertrain,
