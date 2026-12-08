@@ -1,10 +1,14 @@
 import tomllib
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
+from canoe.build_cache import find_deepest_hit, stage_keys
+from canoe.build_cache import restore as restore_snapshot
+from canoe.build_cache import store as store_snapshot
 from canoe.common import CANOEFuel, CANOEModuleOutput, CANOESector, atomic_transaction
 from canoe.common.cache_connector.install import missing_from_cache
 from canoe.common.config_paths import ConfigPath, config_dir_of, join_config_dir
@@ -59,6 +63,36 @@ class CANOECompilerConfig(BaseModel):
                 + "; ".join(f"{s}: {', '.join(names)}" for s, names in repeated.items())
             )
         return value
+
+    @field_validator("sectors")
+    @classmethod
+    def _check_sector_keys_are_not_stage_names(
+        cls, value: dict[str, SectorConfig]
+    ) -> dict[str, SectorConfig]:
+        # Stages are named by sector key, and the build cache refers to them by name
+        reserved = sorted({"base", "electricity", "fuel"} & value.keys())
+        if reserved:
+            raise ValueError(
+                f"sector keys {reserved} are the names of other compiler stages"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _check_build_cache_stages(self) -> "CANOECompilerConfig":
+        cache = self.base.build_cache
+        if cache is None:
+            return self
+        names = [name for name, _ in compiler_stages(self)]
+        asked = list(cache.snapshot_after)
+        if cache.rebuild_from is not None:
+            asked.append(cache.rebuild_from)
+        unknown = [name for name in asked if name not in names]
+        if unknown:
+            raise ValueError(
+                f"build_cache names stages that do not run: {unknown}; "
+                + f"the stages are {names}"
+            )
+        return self
 
     @field_validator("electricity", mode="before")
     @classmethod
@@ -137,6 +171,56 @@ def load_pipeline_config(path: Path) -> CANOEPipelineConfig:
     return CANOEPipelineConfig.model_validate(raw, context={"config_dir": path.parent})
 
 
+def compiler_stages(config: CANOECompilerConfig) -> list[tuple[str, BaseModel]]:
+    """
+    The stages the compiler runs, as `(name, config)` pairs in run order: `base` (the
+    empty database and the emission commodities), each sector under its key in
+    `[compiler.sectors]`, then `electricity` and `fuel` if configured. The emissions
+    check that closes the run is not a stage: it is cheap and reads every output.
+    """
+    stages: list[tuple[str, BaseModel]] = [("base", config.base)]
+    stages.extend(config.sectors.items())
+    if config.electricity is not None:
+        stages.append(("electricity", config.electricity))
+    if config.fuel is not None:
+        stages.append(("fuel", config.fuel))
+    return stages
+
+
+def _run_stage(
+    config: CANOECompilerConfig, name: str, module_outputs: list[CANOEModuleOutput]
+) -> CANOEModuleOutput | None:
+    """
+    Run the stage `name` of `compiler_stages` on the database, given the outputs of
+    the stages before it; return its output (None for `base`, which declares nothing).
+    """
+    # The fuel imports the earlier stages declared: the electricity module supplies
+    # the electricity in them, and the fuel module the rest (including the fuels of
+    # the electricity generators)
+    fuel_imports = [i for output in module_outputs for i in output.fuel_imports]
+    if name == "base":
+        run_initializer(config.base)
+        with atomic_transaction(config.base.db_output_dir) as db_conn:
+            # Emission commodities, before the sectors write emission activities
+            emissions_processing.init(
+                db_conn,
+                config.base.emissions,
+                config.base.provinces,
+                config.base.future_periods,
+                DatasetIdentifier(
+                    sector=CANOESector.Electricity,
+                    code_description="HR",
+                    version=config.base.data_version,
+                ),
+            )
+        return None
+    if name == "electricity" and config.electricity is not None:
+        return config.electricity.run(fuel_imports)
+    if name == "fuel" and config.fuel is not None:
+        return config.fuel.run(fuel_imports)
+    return config.sectors[name].run()
+
+
 def run_compiler(config: CANOECompilerConfig):
     if config.base.data_cache_config.force_sync:
         raise NotImplementedError(
@@ -147,50 +231,51 @@ def run_compiler(config: CANOECompilerConfig):
     if missing is not None:
         raise FileNotFoundError(missing)
 
-    # Initialize empty database
-    run_initializer(config.base)
+    stages = compiler_stages(config)
+    names = [name for name, _ in stages]
+    cache = config.base.build_cache
+    canoe_version = version("canoe")
+    keys = stage_keys(stages, canoe_version) if cache is not None else []
 
-    with atomic_transaction(config.base.db_output_dir) as db_conn:
-        # Emission commodities, before the sectors write emission activities
-        emissions_processing.init(
-            db_conn,
-            config.base.emissions,
-            config.base.provinces,
-            config.base.future_periods,
-            DatasetIdentifier(
-                sector=CANOESector.Electricity,
-                code_description="HR",
-                version=config.base.data_version,
-            ),
-        )
-
-    # Run each sector
+    # Start from the deepest snapshot of the build cache, if there is one
     module_outputs: list[CANOEModuleOutput] = []
-    for sector_name, sector_config in config.sectors.items():
-        logger.info(f"Running sector: {sector_name}")
-        sector_output = sector_config.run()
-        logger.info(f"Sector {sector_name} output: {sector_output}")
-        module_outputs.append(sector_output)
+    first_stage = 0
+    if cache is not None:
+        hit = find_deepest_hit(cache, names, keys)
+        if hit is not None:
+            logger.info(f"Restoring the build cache snapshot after stage {names[hit]}")
+            module_outputs = restore_snapshot(
+                cache, keys[hit], config.base.db_output_dir
+            )
+            first_stage = hit + 1
 
-    # Electricity supply: the electricity the sectors consume, and the grid
-    # behind it; its generators' fuels are imports for the fuel supply
-    sector_imports = [i for output in module_outputs for i in output.fuel_imports]
-    if config.electricity is not None:
-        logger.info("Running electricity supply")
-        module_outputs.append(config.electricity.run(sector_imports))
-    elif any(i.fuel == CANOEFuel.Electricity for i in sector_imports):
+    for i in range(first_stage, len(stages)):
+        logger.info(f"Running stage: {names[i]}")
+        output = _run_stage(config, names[i], module_outputs)
+        if output is not None:
+            logger.info(f"Stage {names[i]} output: {output}")
+            module_outputs.append(output)
+        if cache is not None and names[i] in cache.snapshot_after:
+            logger.info(f"Storing the build cache snapshot after stage {names[i]}")
+            store_snapshot(
+                cache,
+                keys[i],
+                names[i],
+                canoe_version,
+                config.base.db_output_dir,
+                module_outputs,
+            )
+
+    # Imports no module supplies
+    fuel_imports = [i for output in module_outputs for i in output.fuel_imports]
+    if config.electricity is None and any(
+        i.fuel == CANOEFuel.Electricity for i in fuel_imports
+    ):
         logger.warning(
             "No [compiler.electricity] configured: the electricity imports of the "
             + "sectors are not supplied"
         )
-
-    # Fuel supply: imports and distribution of the fuels the sectors and the
-    # electricity module consume
-    fuel_imports = [i for output in module_outputs for i in output.fuel_imports]
-    if config.fuel is not None:
-        logger.info("Running fuel supply")
-        module_outputs.append(config.fuel.run(fuel_imports))
-    elif fuel_imports:
+    if config.fuel is None and fuel_imports:
         logger.warning(
             f"No [compiler.fuel] configured: {len(fuel_imports)} fuel imports of "
             + "the sectors are not supplied"

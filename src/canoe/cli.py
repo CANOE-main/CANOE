@@ -33,7 +33,13 @@ from .common.cache_connector.install import (
     install_cache,
     missing_from_cache,
 )
-from .pipeline import CANOEPipelineConfig, load_pipeline_config, run, run_compiler
+from .pipeline import (
+    CANOEPipelineConfig,
+    compiler_stages,
+    load_pipeline_config,
+    run,
+    run_compiler,
+)
 from .project_init import create_project
 
 app = typer.Typer(
@@ -117,16 +123,82 @@ ConfigArgument = Annotated[
 ]
 
 
+NoBuildCacheOption = Annotated[
+    bool,
+    typer.Option(
+        "--no-build-cache",
+        help="Build every stage, ignoring [compiler.base.build_cache].",
+    ),
+]
+
+RebuildFromOption = Annotated[
+    str | None,
+    typer.Option(
+        "--rebuild-from",
+        metavar="STAGE",
+        help="Build STAGE and the stages after it again, ignoring their build cache "
+        + "snapshots.",
+    ),
+]
+
+
+def _with_build_cache_options(
+    config: CANOEPipelineConfig, no_build_cache: bool, rebuild_from: str | None
+) -> CANOEPipelineConfig:
+    """
+    `config` with the build cache options of the command line applied: without its
+    build cache (`--no-build-cache`), or with the stage to build again from
+    (`--rebuild-from`). Exits if the stage is not one the compiler runs.
+    """
+    if config.compiler is None or config.compiler.base.build_cache is None:
+        if rebuild_from is not None:
+            typer.secho(
+                "--rebuild-from needs [compiler.base.build_cache]", fg="red", err=True
+            )
+            raise typer.Exit(code=1)
+        return config
+    cache = config.compiler.base.build_cache
+    if no_build_cache:
+        cache = None
+    elif rebuild_from is not None:
+        stages = [name for name, _ in compiler_stages(config.compiler)]
+        if rebuild_from not in stages:
+            typer.secho(
+                f"--rebuild-from {rebuild_from}: the stages are {stages}",
+                fg="red",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        cache = cache.model_copy(update={"rebuild_from": rebuild_from})
+    base = config.compiler.base.model_copy(update={"build_cache": cache})
+    compiler = config.compiler.model_copy(update={"base": base})
+    return config.model_copy(update={"compiler": compiler})
+
+
 @app.command(name="run")
-def run_command(config: ConfigArgument) -> None:
+def run_command(
+    config: ConfigArgument,
+    no_build_cache: NoBuildCacheOption = False,
+    rebuild_from: RebuildFromOption = None,
+) -> None:
     """Run the pipeline: compiler, representative periods and Temoa, as configured."""
-    run(_load_runnable_config(config))
+    run(
+        _with_build_cache_options(
+            _load_runnable_config(config), no_build_cache, rebuild_from
+        )
+    )
 
 
 @app.command(name="compile")
-def compile_command(config: ConfigArgument) -> None:
+def compile_command(
+    config: ConfigArgument,
+    no_build_cache: NoBuildCacheOption = False,
+    rebuild_from: RebuildFromOption = None,
+) -> None:
     """Run the compiler only: build the database, without rep. periods or Temoa."""
-    pipeline_config = _load_runnable_config(config)
+    pipeline_config = _with_build_cache_options(
+        _load_runnable_config(config), no_build_cache, rebuild_from
+    )
     if pipeline_config.compiler is None:
         typer.secho(
             f"{config} has no [compiler] (it reads input_database): nothing to compile",

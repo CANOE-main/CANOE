@@ -72,6 +72,15 @@ model_currency_year = 2020
 cache_dir = {{ cache_dir | tojson }}
 cache_date = "2026-08-10"
 
+# Snapshots of the database partway through the compiler: a run restores the last
+# stage whose configuration (and the ones before it) did not change, and only builds
+# the stages after it. Stages: base, the keys of [compiler.sectors], electricity, fuel.
+# `canoe run --no-build-cache` ignores it, `--rebuild-from <stage>` builds that stage
+# and the ones after it again.
+# [compiler.base.build_cache]
+# dir = ".build-cache"
+# snapshot_after = ["residential", "electricity"]
+
 # ####################################################################################
 # END-USE SECTORS
 # ####################################################################################
