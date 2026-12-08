@@ -1120,3 +1120,129 @@ def get_ldv_class_weights() -> pd.DataFrame:
     resource = files("canoe.transportation").joinpath("data/ldv_class_weights.csv")
     with resource.open("r", encoding="utf-8") as handle:
         return pd.read_csv(handle)
+
+
+def get_nrcan_bev_ratings(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Natural Resources Canada fuel consumption ratings of battery-electric
+    light-duty vehicles, model years 2012 to 2026 (cached as
+    `nrcan_fcr_battery_electric_2012_2026`).
+
+    Returns columns `year`, `make`, `model`, `vehicle_class`, `consumption` (combined,
+    kWh per 100 km) and `range` (km).
+    """
+    logger.debug("Loading cached NRCan battery-electric ratings")
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "nrcan_fcr_battery_electric_2012_2026")
+    )
+    return pd.DataFrame(
+        {
+            "year": raw["Model year"].astype(int).to_numpy(),
+            "make": raw["Make"].to_numpy(),
+            "model": raw["Model"].to_numpy(),
+            "vehicle_class": raw["Vehicle class"].to_numpy(),
+            "consumption": raw["Combined (kWh/100 km)"].astype(float).to_numpy(),
+            "range": raw["Range (km)"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_omega_sales(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    US EPA OMEGA baseline fleet of model year 2022 (cached as `epa_omega_baseline`):
+    the battery-electric and plug-in hybrid light-duty vehicles sold, by electric
+    range.
+
+    Returns columns `market` ("Car" or "Light Truck"), `family` ("BEV" or "PHEV"),
+    `range_mi` (on-road charge-depleting range, miles) and `sales`.
+    """
+    logger.debug("Loading cached EPA OMEGA baseline fleet")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "epa_omega_baseline"))
+    raw = raw.loc[raw["powertrain_type"].isin(["BEV", "PHEV"])]
+    return pd.DataFrame(
+        {
+            "market": raw["reg_class_id"].map({"car": "Car", "truck": "Light Truck"}).to_numpy(),
+            "family": raw["powertrain_type"].to_numpy(),
+            "range_mi": raw["onroad_charge_depleting_range_mi"].astype(float).to_numpy(),
+            "sales": raw["sales"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_nrcan_phev_ratings(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Natural Resources Canada fuel consumption ratings of plug-in hybrid light-duty
+    vehicles, model years 2012 to 2026 (cached as `nrcan_fcr_plug_in_hybrid_2012_2026`).
+
+    Returns columns `year`, `make`, `model`, `vehicle_class`, `range` (electric range,
+    km), `fuel` (of the charge-sustaining mode: "X" regular, "Z" premium gasoline),
+    `cs` (charge-sustaining consumption, L per 100 km) and `cd` (the charge-depleting
+    text, e.g. "2.5 (22.3 kWh/100 km)").
+    """
+    logger.debug("Loading cached NRCan plug-in hybrid ratings")
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "nrcan_fcr_plug_in_hybrid_2012_2026")
+    )
+    return pd.DataFrame(
+        {
+            "year": raw["Model year"].astype(int).to_numpy(),
+            "make": raw["Make"].to_numpy(),
+            "model": raw["Model"].to_numpy(),
+            "vehicle_class": raw["Vehicle class"].to_numpy(),
+            "range": raw["Range 1 (km)"].astype(float).to_numpy(),
+            "fuel": raw["Fuel type 2"].to_numpy(),
+            "cs": raw["Combined (L/100 km)"].astype(float).to_numpy(),
+            "cd": raw["Combined Le/100 km"].to_numpy(),
+        }
+    )
+
+
+def get_atb_phev(
+    cache_config: GoldConnectorConfig,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    NREL Transportation ATB 2024 plug-in hybrid inputs: charge-sustaining fuel
+    economy and charge-depleting electricity of each class (cached as
+    `atb_transport_input_inputs_vehicles`), and the utility factors by electric range
+    (light duty) and by class (medium and heavy duty; cached as
+    `atb_transport_input_phev_uf_ldv` and `atb_transport_input_phev_uf_mdhd`).
+
+    Returns (inputs, light-duty utility factors, medium and heavy-duty ones). The
+    inputs have columns `trajectory`, `year`, `weight_category`, `vehicle_class`,
+    `detail`, `range_mi`, `cs` (mi/gge) and `cd` (Wh/mi) for light duty, and for medium
+    and heavy duty the contribution (`arb_share`, `epa55_share`, `epa65_share`), CS
+    (`*_cs`, mi/dge) and CD (`*_cd`, Wh/mi) of each driving cycle. The utility factors
+    have columns `range(mi)` and `phev_uf`, and `vehicle_class` and `phev_uf`.
+    """
+    logger.debug("Loading cached NREL Transportation ATB plug-in hybrid inputs")
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "atb_transport_input_inputs_vehicles")
+    )
+    raw = raw.loc[raw["vehicle_powertrain"] == "Plug-in Hybrid"]
+    inputs = pd.DataFrame(
+        {
+            "trajectory": raw["scenario"].to_numpy(),
+            "year": raw["year"].astype(int).to_numpy(),
+            "weight_category": raw["vehicle_weight_category"].to_numpy(),
+            "vehicle_class": raw["vehicle_class"].to_numpy(),
+            "detail": raw["vehicle_detail"].to_numpy(),
+            "range_mi": raw["range(mi)"].astype(float).to_numpy(),
+            "cs": raw["CS(mi/gge)"].astype(float).to_numpy(),
+            "cd": raw["CD(Wh/mi)"].astype(float).to_numpy(),
+            **{
+                f"{name.lower()}_share": raw[f"{name}_contribution"].astype(float).to_numpy()
+                for name in ("ARB", "EPA55", "EPA65")
+            },
+            **{
+                f"{name.lower()}_cs": raw[f"{name}_CS(mpgde)"].astype(float).to_numpy()
+                for name in ("ARB", "EPA55", "EPA65")
+            },
+            **{
+                f"{name.lower()}_cd": raw[f"{name}_CD(Wh/mi)"].astype(float).to_numpy()
+                for name in ("ARB", "EPA55", "EPA65")
+            },
+        }
+    )
+    ldv = pd.read_parquet(cached_dataset_path(cache_config, "atb_transport_input_phev_uf_ldv"))
+    mdhd = pd.read_parquet(cached_dataset_path(cache_config, "atb_transport_input_phev_uf_mdhd"))
+    return inputs, ldv[["range(mi)", "phev_uf"]], mdhd[["vehicle_class", "phev_uf"]]

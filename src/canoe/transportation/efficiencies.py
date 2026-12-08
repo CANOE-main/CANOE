@@ -16,6 +16,7 @@ import pandas as pd
 
 from canoe.common import CANOEProvince
 
+from .phev import heavy_phev_atb
 from .stocks import existing_vintage
 from .technology_catalog import Powertrain, TransportClass
 
@@ -325,8 +326,8 @@ def bus_atb_consumption(
     combustion and fuel cell powertrains turn it to energy with the HHV of a gallon
     of diesel (GREET), battery-electric ones with the ATB's 37.95 kWh per gallon
     equivalent. The ATB has no gasoline or natural gas bus, so they take diesel's (as
-    the previous module); plug-in hybrids (`DSL_PHEV`) come with the plug-in hybrid
-    card and are not returned.
+    the previous module); plug-in hybrids (`DSL_PHEV`) come from
+    `phev.bus_phev_consumption` and are not returned.
 
     Intercity buses have no ATB class: diesel and gasoline take the transit bus's
     diesel consumption, and the other powertrains that times the consumption of
@@ -557,8 +558,8 @@ def road_efficiencies(
     year of the vintage (see `vintage_years`), the mean load over the mean energy. A
     passenger-km per MJ is a billion passenger-km per PJ.
 
-    Plug-in hybrid buses are left out (they come with the plug-in hybrid card). Any
-    other technology of these classes needs a value.
+    Every technology of these classes needs a value in `consumption` (the plug-in
+    hybrid buses' come from `phev.bus_phev_consumption`).
 
     params:
     - keys: columns `region`, `transport_class`, `powertrain` and `vintage`; other
@@ -581,12 +582,7 @@ def road_efficiencies(
         TransportClass.IntercityBuses,
         TransportClass.Motorcycles,
     ]
-    wanted = keys.loc[
-        [
-            c in classes and p != Powertrain.DieselPlugInHybrid
-            for c, p in zip(keys["transport_class"], keys["powertrain"])
-        ]
-    ]
+    wanted = keys.loc[[c in classes for c in keys["transport_class"]]]
     atb = {
         (row.transport_class, row.powertrain, row.year): row.consumption
         for row in consumption.itertuples()
@@ -739,7 +735,7 @@ def truck_atb_consumption(
     Energy per vehicle-km (MJ) of each truck powertrain in each ATB year: the mean
     over the ATB classes of `weights` (summing to 1), as `atb_energy_per_km` converts
     each. The ATB has no gasoline truck, which takes diesel's consumption (as the
-    previous module); plug-in hybrids come with the plug-in hybrid card and are not
+    previous module); plug-in hybrids come from `phev.heavy_phev_atb` and are not
     returned.
 
     Raises
@@ -785,33 +781,48 @@ def truck_efficiency_notes(ceud_year: int) -> str:
     )
 
 
-def truck_consumption_by_province(
-    atb: pd.DataFrame,
-    trajectory: str,
+def truck_class_weights(
+    atb_classes: list[str],
     medium_counts: pd.Series,
     freight: pd.DataFrame,
     provinces: list[CANOEProvince],
+) -> dict[tuple[CANOEProvince, TransportClass], dict[str, float]]:
+    """
+    Weight of each ATB class in each truck class and province: medium trucks by the
+    GVWR classes of `medium_counts` (Ontario's registered fleet, for every province),
+    heavy ones by the province's regional and long-haul tonne-km (`haul_shares`).
+    """
+    medium = medium_truck_weights(medium_counts, atb_classes)
+    shares = haul_shares(freight, provinces)
+    weights: dict[tuple[CANOEProvince, TransportClass], dict[str, float]] = {}
+    for province in provinces:
+        weights[(province, TransportClass.MediumTrucks)] = medium
+        weights[(province, TransportClass.HeavyTrucks)] = heavy_truck_weights(
+            shares[province]
+        )
+    return weights
+
+
+def truck_consumption_by_province(
+    atb: pd.DataFrame,
+    trajectory: str,
+    weights: dict[tuple[CANOEProvince, TransportClass], dict[str, float]],
+    phev_energy: pd.DataFrame,
 ) -> dict[tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]]:
     """
-    ATB consumption of each class of truck in each province (`truck_atb_consumption`):
-    medium trucks weighted by the GVWR classes of `medium_counts` (Ontario's
-    registered fleet, for every province), heavy ones by the province's regional and
-    long-haul tonne-km (`haul_shares`).
+    ATB consumption of each class of truck in each province, the mean of the ATB
+    classes of `weights` (`truck_class_weights`): `truck_atb_consumption` for the
+    conventional, hybrid, electric and fuel cell powertrains, `phev.heavy_phev_atb`
+    for the plug-in hybrid (`phev_energy`, see `phev.atb_phev_energy`).
     """
-    medium = truck_atb_consumption(
-        atb,
-        trajectory,
-        medium_truck_weights(medium_counts, list(atb["vehicle_class"].unique())),
-    )
-    shares = haul_shares(freight, provinces)
     result: dict[
         tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]
     ] = {}
-    for province in provinces:
-        result[(province, TransportClass.MediumTrucks)] = medium
-        result[(province, TransportClass.HeavyTrucks)] = truck_atb_consumption(
-            atb, trajectory, heavy_truck_weights(shares[province])
-        )
+    for key, class_weights in weights.items():
+        consumption = truck_atb_consumption(atb, trajectory, class_weights)
+        for year, (total, _) in heavy_phev_atb(phev_energy, class_weights).items():
+            consumption[(Powertrain.DieselPlugInHybrid, year)] = total
+        result[key] = consumption
     return result
 
 
@@ -895,8 +906,7 @@ def truck_efficiencies(
     `vintage_years`), the mean load over the mean energy. A tonne-km per MJ is a
     billion tonne-km per PJ.
 
-    Plug-in hybrid trucks are left out (they come with the plug-in hybrid card); any
-    other technology of these classes needs a value.
+    Every technology of these classes needs a value in `consumption`.
 
     params:
     - keys: columns `region`, `transport_class`, `powertrain` and `vintage`; other
@@ -914,12 +924,7 @@ def truck_efficiencies(
         If a technology lacks a value, or a vintage holds no year with data.
     """
     classes = [TransportClass.MediumTrucks, TransportClass.HeavyTrucks]
-    wanted = keys.loc[
-        [
-            c in classes and p != Powertrain.DieselPlugInHybrid
-            for c, p in zip(keys["transport_class"], keys["powertrain"])
-        ]
-    ]
+    wanted = keys.loc[[c in classes for c in keys["transport_class"]]]
     loads = {
         region: {(r.transport_class, r.year): r.load for r in rows.itertuples()}
         for region, rows in load.groupby("region")

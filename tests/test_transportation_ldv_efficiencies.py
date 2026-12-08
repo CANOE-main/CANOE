@@ -263,6 +263,7 @@ def run(keys, rated, atb, existing=(2020,), weights_=None, load=2.0, **kwargs):
         rated,
         atb,
         weights_ or {},
+        kwargs.get("range_shares", {}),
         list(existing),
         kwargs.get("reference_year", 2025),
         2023,
@@ -310,15 +311,14 @@ class TestLdvEfficiencies:
         assert out["efficiency"].iloc[0] == pytest.approx(2.0 / (2.0 * index))
 
     def test_powertrain_without_ratings_uses_the_gasoline_baseline_times_the_atb_ratio(self):
-        atb = {**self.ATB, ("Car", P.FuelCell, 2023): 1.0, ("Car", P.FuelCell, 2030): 0.5}
-        out = run([(CARS, P.FuelCell, 2025)], self.RATED, atb)
+        atb = {**self.ATB, ("Car", P.FuelCell400, 2023): 1.0, ("Car", P.FuelCell400, 2030): 0.5}
+        out = run([(CARS, P.FuelCell400, 2025)], self.RATED, atb)
         baseline_ = 1.0 * 1.0 / 2.0
         assert out["efficiency"].iloc[0] == pytest.approx(2.0 / (baseline_ * 0.5 / 1.0))
 
-    def test_electric_powertrains_and_other_classes_are_left_out(self):
+    def test_other_classes_are_left_out(self):
         out = run(
             [
-                (CARS, P.BatteryElectric, 2025),
                 (TransportClass.MediumTrucks, P.Diesel, 2025),
                 (CARS, P.Gasoline, 2025),
             ],
@@ -331,6 +331,127 @@ class TestLdvEfficiencies:
         atb = {("Car", P.Gasoline, 2023): 2.0}
         with pytest.raises(ValueError, match="2030"):
             run([(CARS, P.Gasoline, 2025)], self.RATED, atb)
+
+
+class TestElectricEfficiencies:
+    GASOLINE = {("Car", P.Gasoline, y): 3.0 for y in (2021, 2022, 2023)}
+    RATED = {
+        **GASOLINE,
+        **{("Car", P.BatteryElectric150, y): 1.0 for y in (2021, 2022, 2023)},
+        **{("Car", P.BatteryElectric300, y): 0.8 for y in (2021, 2022, 2023)},
+    }
+    ATB = {
+        ("Car", p, y): v
+        for p, values in {
+            P.Gasoline: {2023: 3.0, 2030: 3.0},
+            P.BatteryElectric150: {2023: 1.0, 2030: 0.9},
+            P.BatteryElectric200: {2023: 0.9, 2030: 0.8},
+            P.BatteryElectric300: {2023: 0.8, 2030: 0.6},
+            P.BatteryElectric400: {2023: 0.7, 2030: 0.5},
+        }.items()
+        for y, v in values.items()
+    }
+    SHARES = {
+        ("Car", "BEV"): {
+            P.BatteryElectric150: 0.5,
+            P.BatteryElectric200: 0.0,
+            P.BatteryElectric300: 0.5,
+            P.BatteryElectric400: 0.0,
+        }
+    }
+
+    def test_existing_stock_of_all_ranges_is_the_share_weighted_mean_of_the_ranges(self):
+        out = run(
+            [(CARS, P.BatteryElectric, 2020)],
+            self.RATED,
+            self.ATB,
+            range_shares=self.SHARES,
+        )
+        # Mean energy 0.5 * 1.0 + 0.5 * 0.8, mean load 2
+        assert out["efficiency"].iloc[0] == pytest.approx(2.0 / 0.9)
+
+    def test_every_new_range_is_anchored_on_the_300_mile_ratings(self):
+        out = run(
+            [(CARS, P.BatteryElectric150, 2025), (CARS, P.BatteryElectric300, 2025)],
+            self.RATED,
+            self.ATB,
+        )
+        # Anchor 0.8; 2030 over the 300-mile base year: 150-mile 0.9 / 0.8, 300-mile 0.6 / 0.8
+        assert out["efficiency"].tolist() == pytest.approx(
+            [2.0 / (0.8 * 0.9 / 0.8), 2.0 / (0.8 * 0.6 / 0.8)]
+        )
+
+    def test_archetype_is_the_harmonic_mean_weighted_by_sales(self):
+        out = run(
+            [
+                (CARS, P.BatteryElectric150, 2025),
+                (CARS, P.BatteryElectric300, 2025),
+                (CARS, P.BatteryElectricArchetype, 2025),
+            ],
+            self.RATED,
+            self.ATB,
+            range_shares=self.SHARES,
+        )
+        e150, e300, representative = out["efficiency"].tolist()
+        assert representative == pytest.approx(1 / (0.5 / e150 + 0.5 / e300))
+
+    def test_range_without_ratings_in_an_old_vintage_follows_gasoline_history(self):
+        rated = {
+            **self.GASOLINE,
+            ("Car", P.Gasoline, 2020): 6.0,
+            ("Car", P.Gasoline, 2019): 6.0,
+        }
+        out = run(
+            [(CARS, P.BatteryElectric, 2015)],
+            rated,
+            self.ATB,
+            existing=(2015, 2020),
+            range_shares={("Car", "BEV"): {P.BatteryElectric150: 1.0}},
+        )
+        assert out["efficiency"].iloc[0] > 0
+
+
+class TestPlugInHybridEfficiencies:
+    YEARS = (2021, 2022, 2023)
+    RATED = {
+        **{("Car", P.Gasoline, y): 3.0 for y in YEARS},
+        **{("Car", P.GasolinePlugInHybrid35, y): 2.0 for y in YEARS},
+        **{("Car", P.GasolinePlugInHybrid50, y): 1.0 for y in YEARS},
+    }
+    ATB = {
+        ("Car", p, y): v
+        for p, values in {
+            P.Gasoline: {2023: 3.0, 2030: 3.0},
+            P.GasolinePlugInHybrid35: {2023: 2.0, 2030: 1.0},
+            P.GasolinePlugInHybrid50: {2023: 1.0, 2030: 0.8},
+        }.items()
+        for y, v in values.items()
+    }
+    SHARES = {("Car", "PHEV"): {P.GasolinePlugInHybrid35: 0.25, P.GasolinePlugInHybrid50: 0.75}}
+
+    def test_existing_stock_is_the_share_weighted_mean_of_the_ranges(self):
+        out = run(
+            [(CARS, P.GasolinePlugInHybrid, 2020)], self.RATED, self.ATB,
+            range_shares=self.SHARES,
+        )
+        # Mean energy 0.25 * 2 + 0.75 * 1, mean load 2
+        assert out["efficiency"].iloc[0] == pytest.approx(2.0 / 1.25)
+
+    def test_new_range_follows_its_own_atb_trajectory(self):
+        out = run([(CARS, P.GasolinePlugInHybrid35, 2025)], self.RATED, self.ATB)
+        assert out["efficiency"].iloc[0] == pytest.approx(2.0 / (2.0 * 1.0 / 2.0))
+
+    def test_archetype_is_the_harmonic_mean_weighted_by_sales(self):
+        out = run(
+            [
+                (CARS, P.GasolinePlugInHybrid35, 2025),
+                (CARS, P.GasolinePlugInHybrid50, 2025),
+                (CARS, P.GasolinePlugInHybridArchetype, 2025),
+            ],
+            self.RATED, self.ATB, range_shares=self.SHARES,
+        )
+        e35, e50, representative = out["efficiency"].tolist()
+        assert representative == pytest.approx(1 / (0.25 / e35 + 0.75 / e50))
 
 
 class TestLdvLoaders:

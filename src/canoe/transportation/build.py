@@ -38,6 +38,7 @@ from .efficiencies import (
     road_efficiencies,
     road_efficiency_notes,
     road_load_factors,
+    truck_class_weights,
     truck_consumption_by_province,
     truck_efficiencies,
     truck_efficiency_notes,
@@ -57,6 +58,15 @@ from .lifetimes import (
     survival_curve_notes,
     vehicle_lifetimes,
 )
+from .ev_ranges import classify_bev_ratings, omega_range_shares
+from .phev import (
+    atb_phev_energy,
+    bus_phev_consumption,
+    classify_phev_ratings,
+    ldv_phev_atb,
+    ldv_utility_factors,
+)
+from .phev_splits import phev_input_split_notes, phev_input_splits
 from .ldv_efficiencies import (
     class_ratings,
     classify_ratings,
@@ -85,7 +95,11 @@ from .loaders import (
     get_manual_offroad_efficiencies,
     get_moves_survival_rates,
     get_mto_gvwr_counts,
+    get_nrcan_bev_ratings,
     get_nrcan_conventional_ratings,
+    get_omega_sales,
+    get_nrcan_phev_ratings,
+    get_atb_phev,
     get_mto_model_years,
     get_nems_scrappage_rates,
     get_new_registrations,
@@ -416,35 +430,57 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         )
         atb = get_atb_vehicles(cfg.data_cache_config)
         ldv_weights = get_ldv_class_weights()
+        omega_shares = omega_range_shares(get_omega_sales(cfg.data_cache_config))
+        phev_energy = atb_phev_energy(
+            *get_atb_phev(cfg.data_cache_config), cfg.atb_efficiency_trajectory
+        )
         ldv_efficiency = ldv_efficiencies(
             dummy_efficiency[efficiency_keys],
             load,
             class_ratings(
-                classify_ratings(
-                    get_nrcan_conventional_ratings(cfg.data_cache_config),
-                    get_epa_propulsion(cfg.data_cache_config),
+                pd.concat(
+                    [
+                        classify_ratings(
+                            get_nrcan_conventional_ratings(cfg.data_cache_config),
+                            get_epa_propulsion(cfg.data_cache_config),
+                        ),
+                        classify_bev_ratings(get_nrcan_bev_ratings(cfg.data_cache_config)),
+                        classify_phev_ratings(
+                            get_nrcan_phev_ratings(cfg.data_cache_config),
+                            ldv_utility_factors(phev_energy),
+                        ),
+                    ]
                 ),
                 ldv_weights,
             ),
-            ldv_atb_consumption(atb, cfg.atb_efficiency_trajectory, ldv_weights),
+            {
+                **ldv_atb_consumption(atb, cfg.atb_efficiency_trajectory, ldv_weights),
+                **{
+                    key: total
+                    for key, (total, _) in ldv_phev_atb(phev_energy, ldv_weights).items()
+                },
+            },
             cohort_weights(cohorts, road_shares),
+            omega_shares,
             cfg.existing_periods,
             first_period,
             base_year,
             model_projection_years,
+        )
+        truck_weights = truck_class_weights(
+            list(atb["vehicle_class"].unique()),
+            get_mto_gvwr_counts(
+                cfg.data_cache_config, cfg.source_years.mto_vehicle_population
+            ),
+            get_freight_trucking(cfg.data_cache_config),
+            cfg.provinces,
         )
         truck_efficiency = truck_efficiencies(
             dummy_efficiency[efficiency_keys],
             load,
             truck_use.loc[truck_use["series"] != "distance"],
             truck_consumption_by_province(
-                atb,
-                cfg.atb_efficiency_trajectory,
-                get_mto_gvwr_counts(
-                    cfg.data_cache_config, cfg.source_years.mto_vehicle_population
-                ),
-                get_freight_trucking(cfg.data_cache_config),
-                cfg.provinces,
+                atb, cfg.atb_efficiency_trajectory, truck_weights, phev_energy
             ),
             cfg.existing_periods,
             first_period,
@@ -455,10 +491,15 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             dummy_efficiency[efficiency_keys],
             load,
             road_use.loc[road_use["series"] == "intensity"],
-            bus_atb_consumption(
-                atb,
-                get_regen_intercity_efficiency(cfg.data_cache_config),
-                cfg.atb_efficiency_trajectory,
+            pd.concat(
+                [
+                    bus_atb_consumption(
+                        atb,
+                        get_regen_intercity_efficiency(cfg.data_cache_config),
+                        cfg.atb_efficiency_trajectory,
+                    ),
+                    bus_phev_consumption(phev_energy),
+                ]
             ),
             get_gcam_motorcycle_intensity(cfg.data_cache_config),
             cfg.existing_periods,
@@ -497,6 +538,17 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             + dummy_notes(),
             existing_capacity=without_negligible_capacity(
                 vehicle_parameters.existing_capacity, cfg.existing_capacity_tolerance
+            ),
+            input_split=phev_input_splits(
+                vehicle_parameters.input_split,
+                phev_energy,
+                ldv_weights,
+                truck_weights,
+                omega_shares,
+                [min(model_projection_years.values()), max(model_projection_years.values())],
+            ),
+            input_split_notes=phev_input_split_notes(
+                [min(model_projection_years.values()), max(model_projection_years.values())]
             ),
             lifetime_notes=lifetime_notes(cfg.lifetimes.survival_source),
             survival_curve_notes=survival_curve_notes(cfg.lifetimes.survival_source),

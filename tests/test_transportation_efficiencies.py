@@ -384,9 +384,8 @@ class TestRoadEfficiencies:
         new = road(road_keys((MOTO, Powertrain.BatteryElectric, 2025)))
         assert new["efficiency"].tolist() == [pytest.approx(1 / (1.0 * 0.5 / 2.0))]
 
-    def test_plug_in_hybrid_buses_and_other_classes_are_left_out(self):
+    def test_other_classes_are_left_out(self):
         keys = road_keys(
-            (TRANSIT, Powertrain.DieselPlugInHybrid, 2025),
             (TransportClass.Cars, Powertrain.Gasoline, 2025),
             (TRANSIT, Powertrain.Diesel, 2025),
         )

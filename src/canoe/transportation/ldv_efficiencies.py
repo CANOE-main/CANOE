@@ -15,7 +15,7 @@ Gasoline, diesel and hybrid-electric vehicles here; battery-electric and plug-in
 hybrid ones come with their own cards.
 """
 
-import re
+from collections.abc import Callable
 
 import numpy as np
 import pandas as pd
@@ -165,7 +165,8 @@ def ldv_atb_consumption(
     year, the mean of the ATB size classes weighted by the Ontario registered fleet
     (the `basis == "atb"` rows of `loaders.get_ldv_class_weights`). The ATB gives miles
     per gasoline gallon equivalent; the conventional, hybrid and fuel cell powertrains
-    take the HHV of a gallon of gasoline (GREET) per gallon equivalent.
+    take the HHV of a gallon of gasoline (GREET) per gallon equivalent, the
+    battery-electric ones 33.7 kWh.
 
     Raises
     ------
@@ -177,7 +178,11 @@ def ldv_atb_consumption(
         "Diesel Conventional Compression Ignition Vehicle": Powertrain.Diesel,
         "Compressed Natural Gas Conventional Vehicle": Powertrain.CompressedNaturalGas,
         "Gasoline Power Split Hybrid Electric Vehicle": Powertrain.GasolineHybrid,
-        "Hydrogen Fuel Cell Electric Vehicle": Powertrain.FuelCell,
+        "Hydrogen Fuel Cell Electric Vehicle": Powertrain.FuelCell400,
+        "Battery Electric Vehicle (150-mile range)": Powertrain.BatteryElectric150,
+        "Battery Electric Vehicle (200-mile range)": Powertrain.BatteryElectric200,
+        "Battery Electric Vehicle (300-mile range)": Powertrain.BatteryElectric300,
+        "Battery Electric Vehicle (400-mile range)": Powertrain.BatteryElectric400,
     }
     economy = atb.loc[
         (atb["trajectory"] == trajectory)
@@ -193,9 +198,11 @@ def ldv_atb_consumption(
         for (detail, year), cell in mine.groupby(["detail", "year"]):
             if sorted(cell["vehicle_class"]) != sorted(share.index):
                 raise ValueError(f"ATB {trajectory} {year}: {detail} lacks some {ceud} classes")
+            electric = "Battery Electric" in str(detail)
             result[(str(ceud), details[str(detail)], int(year))] = float(
                 sum(
-                    share[row.vehicle_class] * atb_energy_per_km(row.value, False, "gasoline")
+                    share[row.vehicle_class]
+                    * atb_energy_per_km(row.value, electric, "gasoline")
                     for row in cell.itertuples()
                 )
             )
@@ -203,14 +210,39 @@ def ldv_atb_consumption(
 
 
 def analogue(powertrain: Powertrain) -> Powertrain:
-    """The powertrain whose ratings stand in when one has none: gasoline's, the
-    incumbent, for all of them (the previous module chains hybrids through the
-    battery-electric ratings, which come with their own card).
+    """
+    The powertrain whose ratings stand in when one has none (the previous module's
+    chain): hybrids follow the 150-mile battery-electric vehicle, plug-in hybrids the
+    hybrid, longer-range battery-electric vehicles the shorter ones; the rest, and the
+    end of every chain, the gasoline incumbent.
 
-    >>> analogue(Powertrain.FuelCell).value
+    >>> analogue(Powertrain.BatteryElectric400).value
+    'BEV300'
+    >>> analogue(Powertrain.Gasoline).value
     'GSL'
     """
-    return Powertrain.Gasoline
+    P = Powertrain
+    chain = {
+        P.GasolineHybrid: P.BatteryElectric150,
+        P.GasolinePlugInHybrid35: P.GasolineHybrid,
+        P.GasolinePlugInHybrid50: P.GasolineHybrid,
+        P.BatteryElectric200: P.BatteryElectric150,
+        P.BatteryElectric300: P.BatteryElectric150,
+        P.BatteryElectric400: P.BatteryElectric300,
+    }
+    return chain.get(powertrain, P.Gasoline)
+
+
+def analogues(powertrain: Powertrain) -> list[Powertrain]:
+    """The powertrain, its analogue, theirs... down to gasoline.
+
+    >>> [p.value for p in analogues(Powertrain.GasolinePlugInHybrid35)]
+    ['GSL_PHEV35', 'GSL_HEV', 'BEV150', 'GSL']
+    """
+    chain = [powertrain]
+    while chain[-1] != Powertrain.Gasoline:
+        chain.append(analogue(chain[-1]))
+    return chain
 
 
 def rating_ratio(
@@ -221,8 +253,9 @@ def rating_ratio(
     reference_year: int,
 ) -> float | None:
     """The rating of `powertrain` in `year` over that of `reference_year`, or the
-    same ratio of its analogue (see `analogue`) if it lacks either; None if both do."""
-    for candidate in dict.fromkeys([powertrain, analogue(powertrain)]):
+    same ratio of the first of its analogues (see `analogues`) that has both; None if
+    none does."""
+    for candidate in analogues(powertrain):
         a = ratings.get((ceud, candidate, year))
         b = ratings.get((ceud, candidate, reference_year))
         if a is not None and b is not None:
@@ -328,38 +361,147 @@ def cohort_weights(
     return weights
 
 
+def aggregate(powertrain: Powertrain) -> Powertrain:
+    """The existing powertrain (all ranges) whose stock a range variant is part of,
+    which weights its years; any other powertrain is its own.
+
+    >>> aggregate(Powertrain.BatteryElectric300).value
+    'BEV'
+    """
+    family = powertrain.range_family()
+    return family if family is not None else powertrain
+
+
+def existing_means(
+    ratings: dict[tuple[str, Powertrain, int], float],
+    atb: dict[tuple[str, Powertrain, int], float],
+    ceud: str,
+    powertrain: Powertrain,
+    years: list[int],
+    base_year: int,
+    region_load: dict[tuple[TransportClass, int], float],
+    transport_class: TransportClass,
+    weight: Callable[[int], float],
+) -> tuple[float, float]:
+    """
+    Mean load and mean energy per vehicle-km (MJ) of an existing vintage of
+    `powertrain` over its `years`, weighted by `weight(year)` (equally if none has
+    any). Years after `base_year` take its rating and load. A year without rating is
+    left out (its weight renormalised); a vintage with no rated year takes the
+    powertrain's `baseline` times the ratio of its analogue's rating that year over the
+    base year's.
+
+    Raises
+    ------
+    ValueError
+        If no year has a value.
+    """
+    used_years = {y: min(y, base_year) for y in years}
+    rated = any((ceud, powertrain, k) in ratings for k in used_years.values())
+    base = baseline(ratings, atb, ceud, powertrain, base_year)
+    energy: dict[int, float] = {}
+    for y, k in used_years.items():
+        if (ceud, powertrain, k) in ratings:
+            energy[y] = ratings[(ceud, powertrain, k)]
+        elif not rated:
+            ratio = rating_ratio(ratings, ceud, powertrain, k, base_year)
+            if ratio is not None:
+                energy[y] = base * ratio
+    if not energy:
+        raise ValueError(f"{transport_class.value} {powertrain.value}: no rated year")
+    used = list(energy)
+    w = [weight(y) for y in used]
+    if sum(w) <= 0:
+        w = [1.0] * len(used)
+    return (
+        float(
+            np.average(
+                [region_load[(transport_class, used_years[y])] for y in used], weights=w
+            )
+        ),
+        float(np.average([energy[y] for y in used], weights=w)),
+    )
+
+
+def new_means(
+    ratings: dict[tuple[str, Powertrain, int], float],
+    atb: dict[tuple[str, Powertrain, int], float],
+    ceud: str,
+    powertrain: Powertrain,
+    year: int,
+    base_year: int,
+    region_load: dict[tuple[TransportClass, int], float],
+    transport_class: TransportClass,
+    anchor_years: list[int],
+    weight: Callable[[int], float],
+) -> tuple[float, float]:
+    """
+    Load and energy per vehicle-km (MJ) of a new vehicle of `powertrain` in `year`:
+    the anchor's rating (the powertrain's own, except for battery-electric ranges,
+    which take the 300-mile one's) averaged over the `anchor_years` that have it,
+    weighted by `weight(year)`, or the `baseline` if none has; times the ATB
+    consumption of `powertrain` in `year` over that of the anchor in `base_year`
+    (linearly interpolated, `atb_at`). The load is `base_year`'s.
+    """
+    anchor = (
+        Powertrain.BatteryElectric300
+        if powertrain.range_family() == Powertrain.BatteryElectric
+        else powertrain
+    )
+    rated = [y for y in anchor_years if y <= base_year and (ceud, anchor, y) in ratings]
+    if rated:
+        w = [weight(y) for y in rated]
+        value = float(
+            np.average(
+                [ratings[(ceud, anchor, y)] for y in rated],
+                weights=w if sum(w) > 0 else None,
+            )
+        )
+    else:
+        value = baseline(ratings, atb, ceud, anchor, base_year)
+    return (
+        region_load[(transport_class, base_year)],
+        value * atb_at(atb, ceud, powertrain, year) / atb_at(atb, ceud, anchor, base_year),
+    )
+
+
 def ldv_efficiencies(
     keys: pd.DataFrame,
     load: pd.DataFrame,
     ratings: dict[tuple[str, Powertrain, int], float],
     atb: dict[tuple[str, Powertrain, int], float],
     weights: dict[tuple, float],
+    range_shares: dict[tuple[str, str], dict[Powertrain, float]],
     existing_periods: list[int],
     reference_year: int,
     base_year: int,
     projection_years: dict[int, int],
 ) -> pd.DataFrame:
     """
-    Efficiency of the light-duty gasoline, diesel, hybrid, natural gas and fuel cell
-    technologies: the mean load over the mean energy per vehicle-km, weighted by the
-    cohorts of the existing stock (`cohort_weights`).
+    Efficiency of the light-duty gasoline, diesel, hybrid, plug-in hybrid, natural gas,
+    fuel cell and battery-electric technologies: the mean load over the mean energy per
+    vehicle-km, weighted by the cohorts of the existing stock (`cohort_weights`).
 
-    - Existing vintage: the ratings (`class_ratings`) and load of the years it holds,
-      those after `base_year` taking its values; a year without rating is left out
-      (its weight renormalised), or, if the vintage has no rated year, takes the
-      powertrain's `baseline` times the ratio of its analogue's rating that year.
-    - New vintage: the cohort-weighted rating of the latest existing vintage's years
-      (the `baseline` if it has none), times the ATB consumption of the vintage's
-      projection year over `base_year`'s (linearly interpolated, `atb_at`), with the
-      load of `base_year`.
+    - Existing vintage (`existing_means`): the ratings (`class_ratings`) and load of the
+      years it holds, those after `base_year` taking its values. The existing
+      battery-electric and plug-in hybrid stocks, of all ranges, are the mean over the
+      ranges weighted by the share of each in the US sales (`range_shares`).
+    - New vintage (`new_means`): the cohort-weighted rating of the latest existing
+      vintage's years, times the ATB consumption of the vintage's projection year
+      over `base_year`'s, with the load of `base_year`. Every battery-electric range
+      is anchored on the 300-mile one's ratings, the plug-in hybrid ones on their own.
+      The archetypes (`BEV_REP`, `GSL_PHEV_REP`) have the sales-weighted harmonic
+      efficiency of the ranges: the average energy per service.
 
-    Powertrains the other cards handle (battery-electric, plug-in hybrid) and other
-    classes are left out.
+    Other classes are left out.
 
     params:
     - keys: columns `region`, `transport_class`, `powertrain` and `vintage`
     - load: see `efficiencies.road_load_factors`
-    - ratings, atb: see `class_ratings`, `ldv_atb_consumption`
+    - ratings, atb: see `class_ratings`, `ldv_atb_consumption` (the latter with the
+      plug-in hybrids' totals of `phev.ldv_phev_atb` added)
+    - range_shares: the shares of the ranges by market ("Car" or "Light Truck") and
+      family ("BEV" or "PHEV"), see `ev_ranges.omega_range_shares`
 
     Returns the kept rows of `keys` with an `efficiency` column.
 
@@ -368,12 +510,28 @@ def ldv_efficiencies(
     ValueError
         If a technology lacks a value, or a vintage holds no year with data.
     """
+    P = Powertrain
     served = {
-        Powertrain.Gasoline,
-        Powertrain.Diesel,
-        Powertrain.GasolineHybrid,
-        Powertrain.CompressedNaturalGas,
-        Powertrain.FuelCell,
+        P.Gasoline,
+        P.Diesel,
+        P.GasolineHybrid,
+        P.CompressedNaturalGas,
+        P.FuelCell400,
+        P.BatteryElectric,
+        P.BatteryElectric150,
+        P.BatteryElectric200,
+        P.BatteryElectric300,
+        P.BatteryElectric400,
+        P.BatteryElectricArchetype,
+        P.GasolinePlugInHybrid,
+        P.GasolinePlugInHybrid35,
+        P.GasolinePlugInHybrid50,
+        P.GasolinePlugInHybridArchetype,
+    }
+    aggregates = {P.BatteryElectric: "BEV", P.GasolinePlugInHybrid: "PHEV"}
+    archetypes = {
+        P.BatteryElectricArchetype: "BEV",
+        P.GasolinePlugInHybridArchetype: "PHEV",
     }
     wanted = keys.loc[
         [
@@ -399,61 +557,61 @@ def ldv_efficiencies(
                 f"{c.value} vintage {row.vintage} in {row.region.short()} holds no year with data"
             )
 
-        def weight(year: int) -> float:
-            return weights.get((row.region, c, year, p), 0.0)
-
-        if existing:
-            base = baseline(ratings, atb, ceud, p, base_year)
-            # Years after base_year take its rating and load
-            used_years = {y: min(y, base_year) for y in years}
-            period_rated = any((ceud, p, k) in ratings for k in used_years.values())
-            energy: dict[int, float] = {}
-            for y, k in used_years.items():
-                if (ceud, p, k) in ratings:
-                    energy[y] = ratings[(ceud, p, k)]
-                elif not period_rated:
-                    ratio = rating_ratio(ratings, ceud, p, k, base_year)
-                    if ratio is not None:
-                        energy[y] = base * ratio
-            if not energy:
-                raise ValueError(
-                    f"{c.value} {p.value} vintage {row.vintage} holds no rated year"
+        market = ceud_class(c)
+        anchor_years = vintage_years(
+            latest, existing_periods, first_year, reference_year, projection_years
+        )[0]
+        weight_of = {
+            q: (lambda y, q=q: weights.get((row.region, c, y, aggregate(q)), 0.0))
+            for q in Powertrain
+        }
+        if existing and p in aggregates:
+            # All ranges of the existing stock: the ranges' means, weighted by the
+            # sales of each range
+            shares = range_shares[(market, aggregates[p])]
+            parts = {
+                q: existing_means(
+                    ratings, atb, ceud, q, years, base_year, region_load, c, weight_of[p]
                 )
-            used = list(energy)
-            total = sum(weight(y) for y in used)
-            w = [weight(y) for y in used] if total > 0 else [1.0] * len(used)
-            mean_energy = float(np.average([energy[y] for y in used], weights=w))
-            mean_load = float(
-                np.average([region_load[(c, used_years[y])] for y in used], weights=w)
+                for q, s in shares.items()
+                if s > 0
+            }
+            mean_load = sum(shares[q] * m[0] for q, m in parts.items())
+            mean_energy = sum(shares[q] * m[1] for q, m in parts.items())
+            efficiencies.append(mean_load / mean_energy)
+        elif existing:
+            mean_load, mean_energy = existing_means(
+                ratings, atb, ceud, p, years, base_year, region_load, c, weight_of[p]
             )
+            efficiencies.append(mean_load / mean_energy)
+        elif p in archetypes:
+            # One technology for all ranges: the sales-weighted harmonic efficiency
+            # (the energy per service of the ranges, averaged)
+            shares = range_shares[(market, archetypes[p])]
+            energy_per_service = 0.0
+            for q, share in shares.items():
+                if share == 0:
+                    continue
+                mean_load, mean_energy = new_means(
+                    ratings, atb, ceud, q, years[0], base_year, region_load, c,
+                    anchor_years, weight_of[q],
+                )
+                energy_per_service += share * mean_energy / mean_load
+            efficiencies.append(1 / energy_per_service)
         else:
-            anchors = [
-                y
-                for y in vintage_years(latest, existing_periods, first_year, reference_year, projection_years)[0]
-                if y <= base_year and (ceud, p, y) in ratings
-            ]
-            w = [weight(y) for y in anchors]
-            if anchors:
-                anchor = float(
-                    np.average(
-                        [ratings[(ceud, p, y)] for y in anchors],
-                        weights=w if sum(w) > 0 else None,
-                    )
-                )
-            else:
-                anchor = baseline(ratings, atb, ceud, p, base_year)
-            mean_energy = (
-                anchor * atb_at(atb, ceud, p, years[0]) / atb_at(atb, ceud, p, base_year)
+            mean_load, mean_energy = new_means(
+                ratings, atb, ceud, p, years[0], base_year, region_load, c,
+                anchor_years, weight_of[p],
             )
-            mean_load = region_load[(c, base_year)]
-        efficiencies.append(mean_load / mean_energy)
+            efficiencies.append(mean_load / mean_energy)
     return wanted.assign(efficiency=efficiencies).reset_index(drop=True)
 
 
 def ldv_efficiency_notes(ceud_year: int) -> str:
     """Note of the light-duty efficiency rows."""
     return (
-        f"Light-duty gasoline, diesel, hybrid, natural gas and fuel cell: load factor "
+        f"Light-duty gasoline, diesel, hybrid, plug-in hybrid, natural gas, fuel cell "
+        + f"and battery-electric: load factor "
         + f"({ceud_year} NRCan CEUD activity per vehicle-km) over the NRCan fuel "
         + "consumption ratings (median of the models of each size class, weighted by "
         + "Ontario's MTO registered fleet) of the model years each vintage holds; new "

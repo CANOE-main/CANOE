@@ -9,6 +9,7 @@ from canoe.transportation.efficiencies import (
     heavy_truck_weights,
     medium_truck_weights,
     truck_atb_consumption,
+    truck_class_weights,
     truck_consumption_by_province,
     truck_efficiencies,
     truck_year,
@@ -174,13 +175,37 @@ class TestTruckAtbConsumption:
             (ON, ON, 10, 100_000, 1_000, 1.0),
             (ON, ON, 10, 100_000, 10_000, 1.0),
         )
-        result = truck_consumption_by_province(table, "Mid", pd.Series({3: 1.0}), freight, [ON])
+        weights = truck_class_weights(
+            list(table["vehicle_class"].unique()), pd.Series({3: 1.0}), freight, [ON]
+        )
+        empty = pd.DataFrame(
+            columns=["year", "weight_category", "vehicle_class", "range_mi", "uf",
+                     "fuel_mj", "electricity_mj"]
+        )
+        result = truck_consumption_by_province(table, "Mid", weights, empty)
         assert result[(ON, MEDIUM)][(P.Diesel, 2025)] == pytest.approx(
             atb_energy_per_km(10.0, False)
         )
         assert result[(ON, HEAVY)][(P.Diesel, 2025)] == pytest.approx(
             0.5 * atb_energy_per_km(10.0, False) + 0.5 * atb_energy_per_km(5.0, False)
         )
+
+    def test_plug_in_hybrid_takes_the_weighted_total_energy_of_its_classes(self):
+        table = atb({("Class 3 A", "Diesel ICE Vehicle", 2025): 10.0})
+        energy = pd.DataFrame(
+            {
+                "year": [2025],
+                "weight_category": ["Medium Duty"],
+                "vehicle_class": ["Class 3 A"],
+                "range_mi": [0.0],
+                "uf": [0.5],
+                "fuel_mj": [3.0],
+                "electricity_mj": [1.0],
+            }
+        )
+        weights = {(ON, MEDIUM): {"Class 3 A": 1.0}}
+        result = truck_consumption_by_province(table, "Mid", weights, energy)
+        assert result[(ON, MEDIUM)][(P.DieselPlugInHybrid, 2025)] == pytest.approx(4.0)
 
 
 def fleet(load=2.0, litres=30.0, years=(2022, 2023)):
@@ -304,10 +329,9 @@ class TestTruckEfficiencies:
             2.0 / (27.0 * DIESEL_HHV / 100 * 0.8)
         )
 
-    def test_plug_in_hybrids_and_other_classes_are_left_out(self):
+    def test_other_classes_are_left_out(self):
         out = self.run(
             [
-                (HEAVY, P.DieselPlugInHybrid, 2025),
                 (TransportClass.Cars, P.Gasoline, 2025),
                 (HEAVY, P.Diesel, 2025),
             ]
