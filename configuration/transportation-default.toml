@@ -81,7 +81,7 @@ light_duty_utilisation = 0.2          # exact without a profile; with one, the p
 # With a profile: share of the year's light-duty charging that may move away from
 # it (0 = charging exactly on the profile)
 light_duty_charging_flexibility = 0.02
-medium_heavy_duty_utilisation = 0.2   # exact
+medium_heavy_duty_utilisation = 0.3   # exact (Dunsky 2024, Table 19)
 
 # ----------------------------------------------------------
 #                   EMBODIED EMISSIONS

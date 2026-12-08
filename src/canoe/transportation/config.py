@@ -131,9 +131,11 @@ class ChargersConfig(BaseModel):
     season: the charger output balances over the year). The old module's 2% (an
     annual floor of 0.98 times the utilisation) is the default."""
 
-    medium_heavy_duty_utilisation: float = Field(default=0.2, gt=0, le=1)
+    medium_heavy_duty_utilisation: float = Field(default=0.3, gt=0, le=1)
     """Exact annual utilisation of the medium- and heavy-duty chargers (no hourly
-    profile)."""
+    profile). Default 0.3 from Dunsky (2024), Table 19: overnight 100 kW (6 h, 1.5
+    vehicles a day) and fast 350 kW (0.5 h, 6 vehicles a day) ports in an 80/20 mix,
+    6-day weeks. The previous module used 0.2."""
 
 
 class EmbodiedEmissionsConfig(BaseModel):

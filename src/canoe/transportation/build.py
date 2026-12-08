@@ -9,7 +9,12 @@ from loguru import logger
 
 from canoe.common import CANOEModuleOutput, CANOESector, atomic_transaction
 from canoe.common.naming import DatasetIdentifier
-from canoe.common.projections import get_gdp_table, growth_by_period, growth_notes
+from canoe.common.projections import (
+    DemandProjectionPoint,
+    get_gdp_table,
+    growth_by_period,
+    growth_notes,
+)
 from canoe.common.time_slices import TimeSlice
 
 from .demand import (
@@ -75,6 +80,12 @@ from .technology_catalog import (
     infrastructure_technologies,
     range_groups,
     vehicle_technologies,
+)
+from .utilisation import (
+    capacity_factor_notes,
+    capacity_to_activity_notes,
+    road_capacity_factors,
+    road_capacity_to_activity,
 )
 from .validation import validate_db_against_config
 
@@ -298,6 +309,37 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 road_curves,
             ]
         )
+        # Capacity factor of each road class: its activity in the first model period's
+        # label year (the demand method at the period start) over the stock's full use
+        reference_demands = project_demands(
+            base_year_demands(activity, base_year, cfg.provinces, extrapolate),
+            growth_by_period(
+                gdp_table,
+                cfg.provinces,
+                base_year,
+                [first_period],
+                cfg.period_step,
+                DemandProjectionPoint.PeriodStart,
+            ),
+            car_growth_by_period(
+                car_growth_rates(road_activity, cfg.provinces),
+                base_year,
+                [first_period],
+                cfg.period_step,
+                DemandProjectionPoint.PeriodStart,
+            )
+            if cfg.car_demand == "extrapolated"
+            else None,
+        )
+        capacity_to_activity = road_capacity_to_activity(cfg.provinces)
+        capacity_factor = road_capacity_factors(
+            reference_demands,
+            fleet,
+            capacity_to_activity,
+            cfg.provinces,
+            first_period,
+            extrapolate,
+        )
         rpe = cfg.retail_price_equivalent
         vehicle_parameters = dummy_vehicle_parameters(
             vehicles,
@@ -311,6 +353,8 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
             embodied_emissions=cfg.embodied_emissions is not None,
         )
+        # Overwrite the dummy's tables and placeholder notes with the real ones (each
+        # card moves its fields here until the dummy is gone)
         vehicle_parameters = replace(
             vehicle_parameters,
             existing_capacity=without_negligible_capacity(
@@ -318,6 +362,12 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             ),
             lifetime_notes=lifetime_notes(cfg.lifetimes.survival_source),
             survival_curve_notes=survival_curve_notes(cfg.lifetimes.survival_source),
+            capacity_to_activity=capacity_to_activity,
+            capacity_to_activity_notes=capacity_to_activity_notes(),
+            capacity_factor=capacity_factor,
+            capacity_factor_notes=capacity_factor_notes(
+                first_period, cfg.beyond_observed_years
+            ),
         )
         range_shares = dummy_range_shares(vehicles, cfg.provinces, cfg.future_periods)
         infrastructure_parameters = dummy_infrastructure_parameters(

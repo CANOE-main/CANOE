@@ -52,6 +52,10 @@ from canoe.transportation.technology_catalog import (
     TransportDemand,
     VehicleTechnology,
 )
+from canoe.transportation.utilisation import (
+    road_capacity_factors,
+    road_capacity_to_activity,
+)
 
 ON, QC = CANOEProvince.ONTARIO, CANOEProvince.QUEBEC
 
@@ -724,3 +728,54 @@ class TestChargers:
         assert without_negligible_capacity(capacity, 0.001)["capacity"].tolist() == [
             0.001
         ]
+
+
+class TestRoadCapacityFactors:
+    @staticmethod
+    def frames(stock: float, activity: float):
+        classes = [c for c in TransportClass if c.is_road()]
+        fleet = pd.DataFrame(
+            [(ON, c, "stock", 2023, stock) for c in classes],
+            columns=["region", "transport_class", "series", "year", "value"],
+        )
+        demand = pd.DataFrame(
+            [(ON, c.demand(), activity) for c in classes],
+            columns=["region", "demand", "value"],
+        )
+        return demand, fleet
+
+    def test_activity_over_stock_at_full_use(self):
+        demand, fleet = self.frames(stock=1000.0, activity=13.0)
+        c2a = road_capacity_to_activity([ON])
+        factors = road_capacity_factors(demand, fleet, c2a, [ON], 2023, False)
+        cars = factors.set_index("transport_class")["factor"][TransportClass.Cars]
+        assert cars == pytest.approx(13.0 / 1000.0 / 1.3)
+        assert len(factors) == 9
+
+    def test_stock_held_to_the_reference_year(self):
+        demand, fleet = self.frames(stock=1000.0, activity=13.0)
+        c2a = road_capacity_to_activity([ON])
+        held = road_capacity_factors(demand, fleet, c2a, [ON], 2025, False)
+        assert held["factor"].iloc[0] == pytest.approx(13.0 / 1000.0 / 1.3)
+
+    def test_factor_above_one_is_an_error(self):
+        demand, fleet = self.frames(stock=1.0, activity=13.0)
+        with pytest.raises(ValueError, match="outside"):
+            road_capacity_factors(
+                demand, fleet, road_capacity_to_activity([ON]), [ON], 2023, False
+            )
+
+    def test_no_activity_is_an_error(self):
+        demand, fleet = self.frames(stock=1000.0, activity=13.0)
+        demand = demand.iloc[1:]
+        with pytest.raises(ValueError, match="Expected one activity"):
+            road_capacity_factors(
+                demand, fleet, road_capacity_to_activity([ON]), [ON], 2023, False
+            )
+
+    def test_zero_stock_is_an_error(self):
+        demand, fleet = self.frames(stock=0.0, activity=13.0)
+        with pytest.raises(ValueError, match="stock"):
+            road_capacity_factors(
+                demand, fleet, road_capacity_to_activity([ON]), [ON], 2023, False
+            )

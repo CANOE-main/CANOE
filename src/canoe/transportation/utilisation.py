@@ -8,6 +8,7 @@ import pandas as pd
 from canoe.common import CANOEProvince
 
 from .demand import pandemic_years
+from .stocks import fleet_series
 from .technology_catalog import TransportClass
 
 
@@ -60,13 +61,126 @@ def road_capacity_to_activity(provinces: list[CANOEProvince]) -> pd.DataFrame:
     )
 
 
+def road_capacity_factors(
+    activity: pd.DataFrame,
+    fleet: pd.DataFrame,
+    capacity_to_activity: pd.DataFrame,
+    provinces: list[CANOEProvince],
+    reference_year: int,
+    extrapolate: bool,
+) -> pd.DataFrame:
+    """
+    Annual capacity factor of every road class in every province: the activity the
+    class's vehicles deliver in `reference_year` over what its stock would deliver at
+    "full use" (stock × capacity to activity). It is one value for the class, for
+    existing and new vintages, powertrains and periods: the vehicles are assumed to be
+    driven as much as today's fleet whatever their age or powertrain.
+
+    The stock is the CEUD stock of `reference_year` (`stocks.fleet_series`), which is
+    what the existing capacity adds up to: the sales classes are scaled to it
+    (`stocks.sales_cohorts`) and the cohorts of motorcycles and buses spread it, with
+    or without survival curves. The activity is the class's demand projected to
+    `reference_year` with the configured demand method (GDP or extrapolated cars), so
+    the existing fleet delivers the activity of the year it is still there for.
+
+    A single year's activity per vehicle replaces averaging the last 5 non-pandemic
+    years (`utilisation_years`, kept as audit evidence in the data notebook) because a
+    mean over past years overstates what the retained fleet delivers when activity
+    per vehicle has been falling.
+
+    params:
+    - activity: columns `region`, `demand` and `value`, the activity of
+      `reference_year` (billion passenger-km or tonne-km), e.g. the output of
+      `demand.project_demands` for that period
+    - fleet: see `loaders.ceud_road_fleet`
+    - capacity_to_activity: see `road_capacity_to_activity`
+
+    Returns columns `region`, `transport_class` and `factor`.
+
+    Raises
+    ------
+    ValueError
+        If a class has no activity, or no stock, or its factor is not in (0, 1].
+
+    >>> ON, C = CANOEProvince.ONTARIO, TransportClass.Cars
+    >>> classes = [c for c in TransportClass if c.is_road()]
+    >>> fleet = pd.DataFrame(
+    ...     [(ON, c, "stock", 2023, 6000.0) for c in classes],
+    ...     columns=["region", "transport_class", "series", "year", "value"],
+    ... )
+    >>> demand = pd.DataFrame(
+    ...     [(ON, c.demand(), 78.0) for c in classes], columns=["region", "demand", "value"]
+    ... )
+    >>> c2a = road_capacity_to_activity([ON])
+    >>> factors = road_capacity_factors(demand, fleet, c2a, [ON], 2023, False)
+    >>> factors.set_index("transport_class")["factor"][C].round(4)
+    np.float64(0.01)
+    """
+    c2a = {
+        (row.region, row.transport_class): row.capacity_to_activity
+        for row in capacity_to_activity.itertuples()
+    }
+    rows: list[tuple[CANOEProvince, TransportClass, float]] = []
+    for region in provinces:
+        for transport_class in (c for c in TransportClass if c.is_road()):
+            served = activity.loc[
+                (activity["region"] == region)
+                & (activity["demand"] == transport_class.demand())
+            ]
+            if len(served) != 1:
+                raise ValueError(
+                    f"Expected one activity of {transport_class.value} in "
+                    + f"{region.short()}, got {len(served)}"
+                )
+            stock = float(
+                fleet_series(
+                    fleet, region, transport_class, "stock", reference_year, extrapolate
+                )[reference_year]
+            )
+            if stock <= 0:
+                raise ValueError(
+                    f"No {transport_class.value} stock in {region.short()} "
+                    + f"in {reference_year}"
+                )
+            factor = (
+                float(served["value"].iloc[0]) / stock / c2a[(region, transport_class)]
+            )
+            if not 0 < factor <= 1:
+                raise ValueError(
+                    f"Capacity factor of {transport_class.value} in {region.short()} "
+                    + f"is {factor:.4g}, outside (0, 1]"
+                )
+            rows.append((region, transport_class, factor))
+    return pd.DataFrame(rows, columns=["region", "transport_class", "factor"])
+
+
+def capacity_to_activity_notes() -> str:
+    """Note of the road capacity to activity rows."""
+    return (
+        "Convention, not data: a thousand vehicles driven 50 km/h for 6,500 h a year "
+        + "at full load (4 passengers per car, 5 per light passenger truck, 2 per "
+        + "motorcycle, 50 per bus; 1 tonne per light freight truck, 5 per medium "
+        + "truck, 30 per heavy truck); cancels with the capacity factor"
+    )
+
+
+def capacity_factor_notes(reference_year: int, beyond_observed_years: str) -> str:
+    """Note of the road capacity factor rows."""
+    return (
+        f"Activity of {reference_year} (NRCan CEUD, held or extrapolated to it as "
+        + f"'{beyond_observed_years}', projected with the demand method) over the "
+        + f"{reference_year} stock (NRCan CEUD) × capacity to activity; the same for "
+        + "every vintage and powertrain of the class"
+    )
+
+
 def utilisation_years(observed_years: list[int], last_year: int) -> list[int]:
     """
-    The years the observed utilisation (activity per vehicle) of buses and
-    motorcycles is averaged over: the last 5 observed years up to `last_year`,
-    skipping the pandemic years (see `demand.pandemic_years`). Their ridership
-    (activity) collapsed while the fleets (stock) stayed, so they would understate
-    how much the vehicles are used in normal years.
+    The years the observed utilisation (activity per vehicle) of the road classes is
+    shown over in the data notebook: the last 5 observed years up to `last_year`,
+    skipping the pandemic years (see `demand.pandemic_years`), when activity (ridership
+    of buses, motorcycles) collapsed while the fleets (stock) stayed. Audit evidence
+    for `road_capacity_factors`, which does not average.
 
     params:
     - observed_years: years with data (e.g. of the NRCan CEUD tables)
