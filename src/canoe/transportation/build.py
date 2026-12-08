@@ -57,8 +57,17 @@ from .lifetimes import (
     survival_curve_notes,
     vehicle_lifetimes,
 )
+from .ldv_efficiencies import (
+    class_ratings,
+    classify_ratings,
+    cohort_weights,
+    ldv_atb_consumption,
+    ldv_efficiencies,
+    ldv_efficiency_notes,
+)
 from .loaders import (
     ceud_bus_energy,
+    ceud_ldv_distance,
     ceud_offroad_energy,
     ceud_offroad_fuel_energy,
     ceud_offroad_intensity,
@@ -68,12 +77,15 @@ from .loaders import (
     ceud_truck_use,
     get_atb_vehicles,
     get_bus_useful_life,
+    get_epa_propulsion,
     get_freight_trucking,
+    get_ldv_class_weights,
     get_gcam_motorcycle_intensity,
     get_manual_lifetimes,
     get_manual_offroad_efficiencies,
     get_moves_survival_rates,
     get_mto_gvwr_counts,
+    get_nrcan_conventional_ratings,
     get_mto_model_years,
     get_nems_scrappage_rates,
     get_new_registrations,
@@ -398,10 +410,29 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 [
                     road_use.loc[road_use["series"] == "distance"],
                     truck_use.loc[truck_use["series"] == "distance"],
+                    ceud_ldv_distance(ceud),
                 ]
             ),
         )
         atb = get_atb_vehicles(cfg.data_cache_config)
+        ldv_weights = get_ldv_class_weights()
+        ldv_efficiency = ldv_efficiencies(
+            dummy_efficiency[efficiency_keys],
+            load,
+            class_ratings(
+                classify_ratings(
+                    get_nrcan_conventional_ratings(cfg.data_cache_config),
+                    get_epa_propulsion(cfg.data_cache_config),
+                ),
+                ldv_weights,
+            ),
+            ldv_atb_consumption(atb, cfg.atb_efficiency_trajectory, ldv_weights),
+            cohort_weights(cohorts, road_shares),
+            cfg.existing_periods,
+            first_period,
+            base_year,
+            model_projection_years,
+        )
         truck_efficiency = truck_efficiencies(
             dummy_efficiency[efficiency_keys],
             load,
@@ -437,11 +468,17 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         )
         efficiency = with_rows_replaced(
             with_rows_replaced(
-                with_rows_replaced(dummy_efficiency, offroad_efficiency, efficiency_keys),
-                road_efficiency,
+                with_rows_replaced(
+                    with_rows_replaced(
+                        dummy_efficiency, offroad_efficiency, efficiency_keys
+                    ),
+                    road_efficiency,
+                    efficiency_keys,
+                ),
+                truck_efficiency,
                 efficiency_keys,
             ),
-            truck_efficiency,
+            ldv_efficiency,
             efficiency_keys,
         )
         # Overwrite the dummy's tables and placeholder notes with the real ones (each
@@ -454,6 +491,8 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             + road_efficiency_notes(base_year)
             + "; "
             + truck_efficiency_notes(base_year)
+            + "; "
+            + ldv_efficiency_notes(base_year)
             + "; other road vehicles: "
             + dummy_notes(),
             existing_capacity=without_negligible_capacity(

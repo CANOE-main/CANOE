@@ -289,25 +289,29 @@ def road_load_factors(
     return joined[[*keys, "load"]]
 
 
-def atb_energy_per_km(miles_per_gallon_equivalent: float, battery_electric: bool) -> float:
+def atb_energy_per_km(
+    miles_per_gallon_equivalent: float, battery_electric: bool, fuel: str = "diesel"
+) -> float:
     """
-    Energy per vehicle-km (MJ) of an NREL ATB fuel economy in miles per diesel gallon
-    equivalent: the HHV of a gallon of diesel (GREET: 38.6 MJ per litre) for
-    combustion and fuel cell powertrains, the ATB's 37.95 kWh per gallon equivalent
-    for battery-electric ones.
+    Energy per vehicle-km (MJ) of an NREL ATB fuel economy in miles per gallon
+    equivalent of `fuel` ("diesel" for the medium and heavy duty ATB, "gasoline" for
+    the light duty one): the HHV of a gallon of the fuel (GREET: 38.6 and 33.6 MJ per
+    litre) for combustion and fuel cell powertrains, the ATB's energy per gallon
+    equivalent (37.95 and 33.7 kWh) for battery-electric ones.
 
     >>> round(atb_energy_per_km(10.0, False), 2)
     9.08
     >>> round(atb_energy_per_km(10.0, True), 2)
     8.49
+    >>> round(atb_energy_per_km(10.0, False, "gasoline"), 2)
+    7.9
     """
-    diesel_hhv_per_gallon = 38.59941622386618 * 3.785411784  # MJ
-    electric_per_gallon_equivalent = 37945.66929133858 * 0.0036  # MJ
-    mile = 1.609344
+    hhv = {"diesel": 38.59941622386618, "gasoline": 33.568202923012876}  # MJ per litre
+    wh_per_gallon_equivalent = {"diesel": 37945.66929133858, "gasoline": 33700.0}  # Wh per gallon eq.
     per_gallon = (
-        electric_per_gallon_equivalent if battery_electric else diesel_hhv_per_gallon
+        wh_per_gallon_equivalent[fuel] * 0.0036 if battery_electric else hhv[fuel] * 3.785411784
     )
-    return per_gallon / miles_per_gallon_equivalent / mile
+    return per_gallon / miles_per_gallon_equivalent / 1.609344
 
 
 def bus_atb_consumption(

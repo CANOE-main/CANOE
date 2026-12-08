@@ -8,6 +8,7 @@ fix. They return tidy frames; everything downstream is independent of the source
 layout.
 """
 
+from importlib.resources import files
 from pathlib import Path
 
 import pandas as pd
@@ -1010,3 +1011,112 @@ def get_freight_trucking(cache_config: GoldConnectorConfig) -> pd.DataFrame:
             **{name: wide[name].to_numpy() for name in names.values()},
         }
     )
+
+
+def ceud_ldv_distance(ceud: pd.DataFrame) -> pd.DataFrame:
+    """
+    Average distance travelled per vehicle and year (km) of cars and passenger and
+    freight light trucks by province, from CEUD tables 21 and 37
+    (`read_ceud_transportation`).
+
+    Returns columns `region` (`CANOEProvince`), `transport_class`, `series`
+    ("distance"), `year` and `value`.
+
+    Raises
+    ------
+    ValueError
+        If a series is missing.
+    """
+    C = TransportClass
+    LABEL = "Average Distance Travelled per Year (km)"
+    SERIES = {
+        (21, f"{LABEL}|Cars"): C.Cars,
+        (37, f"{LABEL}|Passenger Light Trucks"): C.PassengerLightTrucks,
+        (37, f"{LABEL}|Freight Light Trucks"): C.FreightLightTrucks,
+    }
+    provincial = ceud.loc[~ceud["is_aggregate"]]
+    keys = list(zip(provincial["table_id"], provincial["raw_series"]))
+    rows = provincial.loc[[k in SERIES for k in keys]]
+    missing = sorted(set(SERIES) - set(zip(rows["table_id"], rows["raw_series"])))
+    if missing:
+        raise ValueError(f"CEUD transportation: no light-duty distance in {missing}")
+    return pd.DataFrame(
+        {
+            "region": [CANOEProvince(code) for code in rows["region_code"]],
+            "transport_class": [SERIES[k] for k in zip(rows["table_id"], rows["raw_series"])],
+            "series": "distance",
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].to_numpy(),
+        }
+    )
+
+
+def get_nrcan_conventional_ratings(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Natural Resources Canada fuel consumption ratings of conventional light-duty
+    vehicles, model years 1995 to 2026 (cached as `nrcan_fcr_fuel_consumption_*`; the
+    electric and plug-in ones are separate datasets).
+
+    Returns columns `year`, `make`, `model`, `vehicle_class` (NRCan's, e.g. "Mid-size",
+    "Sport utility vehicle: Small"), `fuel` ("X"/"Z" gasoline, "D" diesel, "E"
+    ethanol, "N" natural gas) and `consumption` (combined, L per 100 km).
+    """
+    logger.debug("Loading cached NRCan fuel consumption ratings")
+    names = [
+        "nrcan_fcr_fuel_consumption_1995_2014",
+        "nrcan_fcr_fuel_consumption_2015_2024",
+        "nrcan_fcr_fuel_consumption_2025",
+        "nrcan_fcr_fuel_consumption_2026",
+    ]
+    raw = pd.concat(
+        [pd.read_parquet(cached_dataset_path(cache_config, name)) for name in names]
+    )
+    return pd.DataFrame(
+        {
+            "year": raw["Model year"].astype(int).to_numpy(),
+            "make": raw["Make"].to_numpy(),
+            "model": raw["Model"].to_numpy(),
+            "vehicle_class": raw["Vehicle class"].to_numpy(),
+            "fuel": raw["Fuel type"].to_numpy(),
+            "consumption": raw["Combined (L/100 km)"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_epa_propulsion(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    US EPA fueleconomy.gov vehicle list (cached as `fueleconomy_vehicles`): the
+    propulsion of each model year, make and model on the US market, gasoline vehicles
+    only.
+
+    Returns columns `year`, `make`, `model` and `propulsion` ("Hybrid",
+    "Plug-in Hybrid", "EV", ... or "" for a conventional vehicle).
+    """
+    logger.debug("Loading cached EPA fueleconomy.gov vehicles")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "fueleconomy_vehicles"))
+    raw = raw.loc[
+        raw["fuelType1"].isin(["Regular Gasoline", "Premium Gasoline", "Midgrade Gasoline"])
+    ]
+    return pd.DataFrame(
+        {
+            "year": raw["year"].astype(int).to_numpy(),
+            "make": raw["make"].to_numpy(),
+            "model": raw["model"].to_numpy(),
+            "propulsion": raw["atvType"].fillna("").to_numpy(),
+        }
+    )
+
+
+def get_ldv_class_weights() -> pd.DataFrame:
+    """
+    Registered light-duty vehicles in Ontario by size class (MTO vehicle population
+    2025, Report A grouped by make and model into the classes of the NRCan ratings and
+    of the NREL ATB; baked in `data/ldv_class_weights.csv`, since the grouping needs a
+    reviewed make and model crosswalk that stays outside the module).
+
+    Returns columns `basis` ("nrcan" or "atb": the class naming), `ceud_class` ("Car"
+    or "Light Truck"), `vehicle_class` and `fit_active_stock`.
+    """
+    resource = files("canoe.transportation").joinpath("data/ldv_class_weights.csv")
+    with resource.open("r", encoding="utf-8") as handle:
+        return pd.read_csv(handle)

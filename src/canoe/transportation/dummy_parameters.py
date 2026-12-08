@@ -244,6 +244,7 @@ def dummy_vehicle_parameters(
         existing_capacity_notes=notes,
         lifetime_notes=notes,
         capacity_to_activity_notes=notes,
+        capacity_factor_notes=notes,
         input_split_notes=notes,
         investment_cost_notes=notes,
         variable_cost_notes=notes,
