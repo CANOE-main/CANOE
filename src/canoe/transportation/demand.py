@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from canoe.common import CANOEProvince
+from canoe.common.periods import period_end_years
 from canoe.common.projections import DemandProjectionPoint, projected_growth_by_period
 
 from .technology_catalog import TransportDemand
@@ -371,3 +372,22 @@ def project_demands(
         .sort_values(["region", "period"], kind="stable")
         .reset_index(drop=True)
     )
+
+
+def projection_years(
+    future_periods: list[int], period_step: int, projection_point: DemandProjectionPoint
+) -> dict[int, int]:
+    """
+    Year each model period reads its projected data at: the end of the period (the
+    previous module's convention, data of period p at p + 5) or its label year. The
+    `legacy` point reads label years too. Used for the efficiencies and costs of
+    new vehicles, which follow the same point as the demands.
+
+    >>> projection_years([2025, 2030], 5, DemandProjectionPoint.PeriodEnd)
+    {2025: 2030, 2030: 2035}
+    >>> projection_years([2025, 2030], 5, DemandProjectionPoint.PeriodStart)
+    {2025: 2025, 2030: 2030}
+    """
+    if projection_point == DemandProjectionPoint.PeriodEnd:
+        return period_end_years(future_periods, period_step)
+    return {period: period for period in future_periods}

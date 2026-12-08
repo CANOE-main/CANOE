@@ -652,3 +652,96 @@ def get_atb_vehicles(cache_config: GoldConnectorConfig) -> pd.DataFrame:
             "value": raw["value"].astype(float).to_numpy(),
         }
     )
+
+
+def get_manual_offroad_efficiencies(
+    cache_config: GoldConnectorConfig,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    The previous module's reviewed table of off-road efficiency multipliers
+    (`efficiency_multipliers.csv`, cached as `transport_manual_efficiency`; EPRI
+    US-REGEN and GREET): the consumption of each fuel relative to the mode's
+    incumbent (jet fuel, diesel, marine diesel oil) and the yearly efficiency
+    improvement. Rows for technologies that don't exist (electric rail) are left out.
+
+    The rail rows are labelled "relative energy intensity" but hold efficiency
+    ratios (electric 4.17 is REGEN's consumption ratio 0.24, hydrogen 1.54 and 1.67
+    are 0.65 and 0.6), while the marine rows are consumption ratios (liquefied gas
+    1.36 uses more energy than marine diesel). The rail ones are inverted here so
+    both are consumption ratios, as the previous module did.
+
+    Returns two frames. The consumption ratios have columns `transport_class`,
+    `powertrain`, `until_year` (the end year of the period the ratio is for, 2035 or
+    2050; NaN for every year) and `consumption_ratio`. The improvement rates have
+    `transport_class`, `powertrain` (None for the modes' other powertrains) and
+    `rate` (annual).
+
+    Raises
+    ------
+    ValueError
+        If the table has a category, sub-category, parameter or period unknown here.
+    """
+    CLASSES = {
+        "passenger_air": TransportClass.PassengerAir,
+        "freight_air": TransportClass.FreightAir,
+        "passenger_rail": TransportClass.PassengerRail,
+        "freight_rail": TransportClass.FreightRail,
+        "freight_marine": TransportClass.FreightMarine,
+    }
+    # None: no such technology (electric rail) / every other powertrain
+    POWERTRAINS = {
+        "lng": Powertrain.LiquefiedNaturalGas,
+        "h2": Powertrain.Hydrogen,
+        "hfo": Powertrain.HeavyFuelOil,
+        "electric": None,
+    }
+    RATES = {"all": None, "remainder": None, **POWERTRAINS}
+    END_YEARS = {"all": float("nan"), "through_2035": 2035.0, "through_2050": 2050.0}
+    RATIOS = {
+        "diesel_relative_energy_intensity": True,  # efficiency ratio: invert
+        "mdo_relative_energy_intensity": False,
+    }
+    logger.debug("Loading cached manual off-road efficiency multipliers")
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "transport_manual_efficiency")
+    )
+    ratios: list[tuple[TransportClass, Powertrain, float, float]] = []
+    rates: list[tuple[TransportClass, Powertrain | None, float]] = []
+    for row in raw.itertuples():
+        if row.category not in CLASSES or row.period not in END_YEARS:
+            raise ValueError(
+                f"Manual efficiencies: unknown row {row.category} {row.period}"
+            )
+        transport_class = CLASSES[row.category]
+        if row.parameter == "annual_improvement_rate":
+            if row.sub_category not in RATES:
+                raise ValueError(f"Manual efficiencies: unknown {row.sub_category}")
+            rates.append((transport_class, RATES[row.sub_category], float(row.value)))
+        elif row.parameter in RATIOS:
+            if row.sub_category not in POWERTRAINS:
+                raise ValueError(f"Manual efficiencies: unknown {row.sub_category}")
+            powertrain = POWERTRAINS[row.sub_category]
+            if powertrain is not None:
+                value = float(row.value)
+                ratios.append(
+                    (
+                        transport_class,
+                        powertrain,
+                        END_YEARS[row.period],
+                        1 / value if RATIOS[row.parameter] else value,
+                    )
+                )
+        else:
+            raise ValueError(f"Manual efficiencies: unknown {row.parameter}")
+    return (
+        pd.DataFrame(
+            ratios,
+            columns=[
+                "transport_class",
+                "powertrain",
+                "until_year",
+                "consumption_ratio",
+            ],
+        ),
+        pd.DataFrame(rates, columns=["transport_class", "powertrain", "rate"]),
+    )

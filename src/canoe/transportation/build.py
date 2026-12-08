@@ -23,6 +23,7 @@ from .demand import (
     car_growth_rates,
     offroad_activity,
     project_demands,
+    projection_years,
 )
 from .dummy_parameters import (
     dummy_infrastructure_parameters,
@@ -30,6 +31,7 @@ from .dummy_parameters import (
     dummy_range_shares,
     dummy_vehicle_parameters,
 )
+from .efficiencies import offroad_efficiencies, offroad_efficiency_notes
 from .entities import (
     TransportationEntities,
     build_demand,
@@ -54,6 +56,7 @@ from .loaders import (
     get_atb_vehicles,
     get_bus_useful_life,
     get_manual_lifetimes,
+    get_manual_offroad_efficiencies,
     get_moves_survival_rates,
     get_mto_model_years,
     get_nems_scrappage_rates,
@@ -76,6 +79,7 @@ from .stocks import (
 )
 from .survival import class_survival_curves, survival_curves, survival_with_tail
 from .technology_catalog import (
+    TransportClass,
     TransportDemand,
     infrastructure_technologies,
     range_groups,
@@ -353,10 +357,34 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
             embodied_emissions=cfg.embodied_emissions is not None,
         )
+        # Efficiencies: the off-road modes' from data, over the dummy's rows of the
+        # same technologies and vintages
+        dummy_efficiency = vehicle_parameters.efficiency
+        offroad_efficiency = offroad_efficiencies(
+            dummy_efficiency[["region", "transport_class", "powertrain", "vintage"]],
+            ceud_offroad_intensity(ceud),
+            *get_manual_offroad_efficiencies(cfg.data_cache_config),
+            cfg.existing_periods,
+            first_period,
+            base_year,
+            projection_years(
+                cfg.future_periods, cfg.period_step, cfg.demand_projection_point
+            ),
+        )
+        is_offroad = [
+            c in TransportClass.offroad_modes()
+            for c in dummy_efficiency["transport_class"]
+        ]
         # Overwrite the dummy's tables and placeholder notes with the real ones (each
         # card moves its fields here until the dummy is gone)
         vehicle_parameters = replace(
             vehicle_parameters,
+            efficiency=pd.concat(
+                [dummy_efficiency.loc[[not o for o in is_offroad]], offroad_efficiency]
+            ).reset_index(drop=True),
+            efficiency_notes=offroad_efficiency_notes(base_year)
+            + "; road vehicles: "
+            + dummy_notes(),
             existing_capacity=without_negligible_capacity(
                 vehicle_parameters.existing_capacity, cfg.existing_capacity_tolerance
             ),
