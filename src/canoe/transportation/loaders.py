@@ -534,14 +534,23 @@ def ceud_bus_energy(ceud: pd.DataFrame) -> pd.DataFrame:
     (`read_ceud_transportation`).
 
     Returns columns `region` (`CANOEProvince`), `transport_class`, `year`, `fuel`
-    (CEUD's: "Motor Gasoline", "Ethanol", "Diesel Fuel Oil", "Biodiesel Fuel",
-    "Natural Gas", "Electricity", "Propane") and `value` (PJ).
+    ("gasoline", "ethanol", "diesel", "biodiesel", "natural_gas", "electricity" or
+    "propane") and `value` (PJ).
 
     Raises
     ------
     ValueError
-        If a table has no energy by source.
+        If a table has no energy by source, or a source is unknown.
     """
+    fuels = {
+        "Motor Gasoline": "gasoline",
+        "Ethanol": "ethanol",
+        "Diesel Fuel Oil": "diesel",
+        "Biodiesel Fuel": "biodiesel",
+        "Natural Gas": "natural_gas",
+        "Electricity": "electricity",
+        "Propane": "propane",
+    }
     TABLES = {
         (28, "School Buses"): TransportClass.SchoolBuses,
         (29, "Urban Transit"): TransportClass.TransitBuses,
@@ -556,6 +565,10 @@ def ceud_bus_energy(ceud: pd.DataFrame) -> pd.DataFrame:
     missing = sorted(set(TABLES) - set(zip(rows["table_id"], rows["series_group"])))
     if missing:
         raise ValueError(f"CEUD transportation: no bus energy by source in {missing}")
+    sources = rows["series_name"].str.removeprefix(prefix)
+    unknown = sorted(set(sources) - set(fuels))
+    if unknown:
+        raise ValueError(f"CEUD transportation: unknown bus energy sources {unknown}")
     return pd.DataFrame(
         {
             "region": [CANOEProvince(code) for code in rows["region_code"]],
@@ -563,7 +576,7 @@ def ceud_bus_energy(ceud: pd.DataFrame) -> pd.DataFrame:
                 TABLES[k] for k in zip(rows["table_id"], rows["series_group"])
             ],
             "year": rows["year"].astype(int).to_numpy(),
-            "fuel": rows["series_name"].str.removeprefix(prefix).to_numpy(),
+            "fuel": [fuels[s] for s in sources],
             "value": rows["value"].to_numpy(),
         }
     )
@@ -625,34 +638,211 @@ def ceud_offroad_fuel_energy(ceud: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def atb_powertrain(segment: str, detail: str) -> Powertrain | None:
+    """
+    The powertrain of the model that an NREL ATB 2024 vehicle (`vehicle_detail`)
+    stands for, or None for the ATB vehicles the model has no technology for (micro
+    and mild hybrids, turbo engines, the 30-mile plug-in hybrid, diesel with
+    integrated starter generator). The ignored vehicles are listed so that a label
+    the ATB renames or adds is an error, not a vehicle silently left out.
+
+    >>> atb_powertrain("medium_heavy", "Diesel ICE Vehicle").value
+    'DSL'
+    >>> atb_powertrain("light", "Battery Electric Vehicle (300-mile range)").value
+    'BEV300'
+    >>> atb_powertrain("light", "Gasoline Micro Hybrid Electric Vehicle (spark ignition)") is None
+    True
+
+    Raises
+    ------
+    ValueError
+        If the vehicle is neither a powertrain of the model nor an ignored one.
+    """
+    P = Powertrain
+    light = {
+        "Gasoline ICE Vehicle (spark ignition)": P.Gasoline,
+        "Diesel Conventional Compression Ignition Vehicle": P.Diesel,
+        "Compressed Natural Gas Conventional Vehicle": P.CompressedNaturalGas,
+        "Gasoline Power Split Hybrid Electric Vehicle": P.GasolineHybrid,
+        "Hydrogen Fuel Cell Electric Vehicle": P.FuelCell400,
+        "Battery Electric Vehicle (150-mile range)": P.BatteryElectric150,
+        "Battery Electric Vehicle (200-mile range)": P.BatteryElectric200,
+        "Battery Electric Vehicle (300-mile range)": P.BatteryElectric300,
+        "Battery Electric Vehicle (400-mile range)": P.BatteryElectric400,
+        "Gasoline Extended Range Plug-in Hybrid Electric Vehicle (35-mile electric range)": P.GasolinePlugInHybrid35,
+        "Gasoline Extended Range Plug-in Hybrid Electric Vehicle (50-mile electric range)": P.GasolinePlugInHybrid50,
+    }
+    medium_heavy = {
+        "Diesel ICE Vehicle": P.Diesel,
+        "Diesel Parallel Hybrid Electric Vehicle": P.DieselHybrid,
+        "Diesel Series Plug-in Hybrid Electric Vehicle": P.DieselPlugInHybrid,
+        "Battery Electric Vehicle": P.BatteryElectric,
+        "Hydrogen Fuel Cell Electric Vehicle": P.FuelCell,
+        "Hydrogen Fuel Cell Hybrid Electric Vehicle": P.FuelCellHybrid,
+    }
+    ignored = {
+        "light": {
+            "Gasoline ICE Vehicle (spark ignition with turbo)",
+            "Gasoline Micro Hybrid Electric Vehicle (spark ignition)",
+            "Gasoline Micro Hybrid Electric Vehicle (spark ignition with turbo)",
+            "Gasoline Mild Hybrid Electric Vehicle (belt-driven integrated starter generator with spark ignition)",
+            "Gasoline Mild Hybrid Electric Vehicle (belt-driven integrated starter generator with spark ignition and turbo)",
+            "Gasoline Power Split Plug-in Hybrid Electric Vehicle (30-mile electric range)",
+        },
+        "medium_heavy": {"Diesel ICE Vehicle with Integrated Starter Generator"},
+    }
+    known = {"light": light, "medium_heavy": medium_heavy}[segment]
+    if detail in known:
+        return known[detail]
+    if detail in ignored[segment]:
+        return None
+    raise ValueError(f"Unknown NREL ATB {segment} vehicle {detail!r}")
+
+
+def atb_segment(weight_category: str) -> str:
+    """
+    "light" or "medium_heavy" for an NREL ATB `vehicle_weight_category` ("Light Duty"
+    or "Medium/Heavy Duty").
+
+    Raises
+    ------
+    ValueError
+        If the category is not one of them.
+    """
+    segments = {"Light Duty": "light", "Medium/Heavy Duty": "medium_heavy"}
+    if weight_category not in segments:
+        raise ValueError(f"Unknown NREL ATB weight category {weight_category!r}")
+    return segments[weight_category]
+
+
+def atb_truck_class(vehicle_class: str) -> tuple[int | None, str | None]:
+    """
+    GVWR class number and vocation of an NREL ATB medium or heavy-duty vehicle class
+    ("Class 8 Longhaul Sleeper" is class 8, "long_haul"). Vocations: "school",
+    "transit", "refuse", "regional_haul" (the regional, beverage and drayage day cabs),
+    "long_haul" (the sleeper cab) and "other" (vans, boxes, service, construction,
+    vocational...). Light-duty classes ("Compact") have neither.
+
+    >>> atb_truck_class("Class 7 Medium School")
+    (7, 'school')
+    >>> atb_truck_class("Compact")
+    (None, None)
+
+    Raises
+    ------
+    ValueError
+        If a "Class N" label is not one of the ATB 2024's.
+    """
+    vocations = {
+        "Medium Van": "other",
+        "Medium Pickup": "other",
+        "Medium School": "school",
+        "Medium Box": "other",
+        "Medium Service": "other",
+        "Medium StepVan": "other",
+        "Medium Utility": "other",
+        "Medium Construction": "other",
+        "Medium Vocational": "other",
+        "Tractor DayCab": "other",
+        "Beverage DayCab": "regional_haul",
+        "Drayage DayCab": "regional_haul",
+        "Regional DayCab": "regional_haul",
+        "Longhaul Sleeper": "long_haul",
+        "Refuse Heavy": "refuse",
+        "Transit Heavy": "transit",
+        "Vocational Heavy": "other",
+    }
+    if not vehicle_class.startswith("Class "):
+        return None, None
+    number, _, label = vehicle_class[len("Class ") :].partition(" ")
+    if not number.isdigit() or label not in vocations:
+        raise ValueError(f"Unknown NREL ATB vehicle class {vehicle_class!r}")
+    return int(number), vocations[label]
+
+
 def get_atb_vehicles(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     """
     NREL Transportation Annual Technology Baseline 2024, vehicle outputs
-    (`vehicles.csv`, cached as `atb_transport_output_vehicles`): fuel economy,
-    prices and battery costs by class, powertrain, technology trajectory and year
-    (2023, 2025, 2030, ... 2050).
+    (`vehicles.csv`, cached as `atb_transport_output_vehicles`): the fuel economy and
+    the modelled price of each class and powertrain, by technology trajectory and year
+    (2023, 2025, 2030, ... 2050). The ATB's other metrics (battery and fuel cell costs,
+    range, pack energy) and the vehicles the model has no powertrain for (see
+    `atb_powertrain`) are not returned.
 
     Returns columns `trajectory` ("Mid", "Advanced", "Conservative", "Constant"),
-    `year`, `weight_category`, `vehicle_class` (e.g. "Class 8 Transit Heavy"),
-    `powertrain`, `detail` (e.g. "Diesel ICE Vehicle"), `metric` (with units, e.g.
-    "Fuel Economy (mi/dge)") and `value`.
+    `year`, `segment` ("light" or "medium_heavy"), `vehicle_class` (the ATB's own name,
+    e.g. "Class 8 Transit Heavy"), `gvwr_class` and `vocation` (see `atb_truck_class`;
+    none for light duty), `powertrain` (a `Powertrain`), `metric` ("fuel_economy" or
+    "price"), `value`, and the basis of the value: `gallon_equivalent` ("gasoline" or
+    "diesel", the fuel of the gallon that a fuel economy in miles per gallon
+    equivalent refers to) for the fuel economy, `currency` and `currency_year` for the
+    price.
+
+    Raises
+    ------
+    ValueError
+        If the fuel economies in miles per gasoline and diesel gallon equivalent or
+        the prices in USD of 2022 are missing (a renamed metric or unit), or a label
+        is unknown.
     """
     logger.debug("Loading cached NREL Transportation ATB vehicles")
     raw = pd.read_parquet(
         cached_dataset_path(cache_config, "atb_transport_output_vehicles")
     )
+    metrics = {
+        "Fuel Economy (mi/gge)": ("fuel_economy", "gasoline", None, None),
+        "Fuel Economy (mi/dge)": ("fuel_economy", "diesel", None, None),
+        "Modeled Vehicle Price (2022$)": ("price", None, "USD", 2022),
+    }
+    missing = sorted(set(metrics) - set(raw["metric"]))
+    if missing:
+        raise ValueError(f"NREL ATB vehicles: no metric {missing}")
+    rows = raw.loc[raw["metric"].isin(list(metrics))]
+    segments = [atb_segment(c) for c in rows["vehicle_weight_category"]]
+    powertrains = [
+        atb_powertrain(s, d) for s, d in zip(segments, rows["vehicle_detail"])
+    ]
+    known = [p is not None for p in powertrains]
+    rows = rows.loc[known]
+    classes = [atb_truck_class(c) for c in rows["vehicle_class"]]
+    labels = [metrics[m] for m in rows["metric"]]
     return pd.DataFrame(
         {
-            "trajectory": raw["scenario"].to_numpy(),
-            "year": raw["year"].astype(int).to_numpy(),
-            "weight_category": raw["vehicle_weight_category"].to_numpy(),
-            "vehicle_class": raw["vehicle_class"].to_numpy(),
-            "powertrain": raw["vehicle_powertrain"].to_numpy(),
-            "detail": raw["vehicle_detail"].to_numpy(),
-            "metric": raw["metric"].to_numpy(),
-            "value": raw["value"].astype(float).to_numpy(),
+            "trajectory": rows["scenario"].to_numpy(),
+            "year": rows["year"].astype(int).to_numpy(),
+            "segment": [s for s, k in zip(segments, known) if k],
+            "vehicle_class": rows["vehicle_class"].to_numpy(),
+            "gvwr_class": pd.array([c[0] for c in classes], dtype="Int64"),
+            "vocation": [c[1] for c in classes],
+            "powertrain": pd.Series(
+                [p for p in powertrains if p is not None], dtype=object
+            ),
+            "metric": [m[0] for m in labels],
+            "value": rows["value"].astype(float).to_numpy(),
+            "gallon_equivalent": [m[1] for m in labels],
+            "currency": [m[2] for m in labels],
+            "currency_year": [m[3] for m in labels],
         }
     )
+
+
+def atb_price_basis(atb: pd.DataFrame) -> tuple[str, int]:
+    """
+    Currency and year of the prices of `atb` (see `get_atb_vehicles`).
+
+    Raises
+    ------
+    ValueError
+        If `atb` has no prices, or prices in more than one currency or year.
+    """
+    basis = {
+        (c, int(y))
+        for c, y in zip(atb["currency"], atb["currency_year"])
+        if isinstance(c, str)
+    }
+    if len(basis) != 1:
+        raise ValueError(f"NREL ATB prices have {len(basis)} currency bases: {basis}")
+    return next(iter(basis))
 
 
 def ceud_road_use(ceud: pd.DataFrame) -> pd.DataFrame:
@@ -721,8 +911,8 @@ def get_gcam_motorcycle_intensity(cache_config: GoldConnectorConfig) -> pd.DataF
     transportation data (UCD, cached as `gcam_ucd_transport`), by technology and
     year (2005 to 2100, every five years).
 
-    Returns columns `technology` ("Liquids" or "BEV"), `year` and `value` (MJ per
-    vehicle-km).
+    Returns columns `powertrain` (gasoline for GCAM's "Liquids", battery-electric for
+    "BEV"), `year` and `value` (MJ per vehicle-km).
 
     Raises
     ------
@@ -745,9 +935,12 @@ def get_gcam_motorcycle_intensity(cache_config: GoldConnectorConfig) -> pd.DataF
             f"GCAM motorcycle intensity: technologies {set(rows['UCD_technology'])}, "
             + f"units {set(rows['unit'])}"
         )
+    powertrains = {"Liquids": Powertrain.Gasoline, "BEV": Powertrain.BatteryElectric}
     return pd.DataFrame(
         {
-            "technology": rows["UCD_technology"].to_numpy(),
+            "powertrain": pd.Series(
+                [powertrains[t] for t in rows["UCD_technology"]], dtype=object
+            ),
             "year": rows["year"].astype(int).to_numpy(),
             "value": rows["value"].astype(float).to_numpy(),
         }
@@ -759,13 +952,15 @@ def get_regen_intercity_efficiency(cache_config: GoldConnectorConfig) -> pd.Data
     Intercity bus efficiency assumptions of EPRI US-REGEN v2025 (chart 4, cached as
     `epri_regen`) by REGEN technology and year.
 
-    Returns columns `technology` (REGEN's key: "icev-dsl", "icev-mgs", "cngv", "bev",
-    "hfcv"), `year` and `value` (miles per gallon of diesel equivalent).
+    Returns columns `powertrain` (diesel for REGEN's "icev-dsl", gasoline "icev-mgs",
+    natural gas "cngv", battery-electric "bev", fuel cell "hfcv"), `year` and `value`
+    (miles per gallon of diesel equivalent).
 
     Raises
     ------
     ValueError
-        If the chart has no intercity bus rows or the unit is not mpg-e.
+        If the chart has no intercity bus rows, the unit is not mpg-e or a technology
+        key is unknown.
     """
     logger.debug("Loading cached EPRI US-REGEN charts")
     raw = pd.read_parquet(cached_dataset_path(cache_config, "epri_regen"))
@@ -774,9 +969,21 @@ def get_regen_intercity_efficiency(cache_config: GoldConnectorConfig) -> pd.Data
         raise ValueError(
             f"REGEN chart 4 intercity bus: {len(rows)} rows, units {set(rows['unit'])}"
         )
+    powertrains = {
+        "icev-dsl": Powertrain.Diesel,
+        "icev-mgs": Powertrain.Gasoline,
+        "cngv": Powertrain.CompressedNaturalGas,
+        "bev": Powertrain.BatteryElectric,
+        "hfcv": Powertrain.FuelCell,
+    }
+    unknown = sorted(set(rows["technology_key"]) - set(powertrains))
+    if unknown:
+        raise ValueError(f"REGEN chart 4 intercity bus: unknown technologies {unknown}")
     return pd.DataFrame(
         {
-            "technology": rows["technology_key"].to_numpy(),
+            "powertrain": pd.Series(
+                [powertrains[t] for t in rows["technology_key"]], dtype=object
+            ),
             "year": rows["year"].astype(int).to_numpy(),
             "value": rows["value"].astype(float).to_numpy(),
         }
@@ -1051,6 +1258,86 @@ def ceud_ldv_distance(ceud: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def nrcan_fuel(code: str) -> str:
+    """
+    The fuel of an NRCan fuel consumption rating's "Fuel type" code: "gasoline" for
+    "X" (regular) and "Z" (premium), "diesel" for "D", "ethanol" for "E" (E85) and
+    "natural_gas" for "N".
+
+    >>> nrcan_fuel("Z")
+    'gasoline'
+
+    Raises
+    ------
+    ValueError
+        If the code is not one of them.
+    """
+    fuels = {
+        "X": "gasoline",
+        "Z": "gasoline",
+        "D": "diesel",
+        "E": "ethanol",
+        "N": "natural_gas",
+    }
+    if code not in fuels:
+        raise ValueError(f"Unknown NRCan fuel type {code!r}")
+    return fuels[code]
+
+
+def nrcan_vehicle_classes(classes: pd.Series) -> pd.Series:
+    """
+    `classes` (NRCan "Vehicle class" labels), checked against the classes of the NRCan
+    ratings, so that a renamed or new class is an error rather than a class without a
+    fleet weight (see `get_ldv_class_weights`) that silently counts for nothing.
+    "Special purpose vehicle" has no weight on purpose; "Sport utility vehicle" is the
+    unsplit class of the model years before 2013 (see `get_ldv_class_weights`).
+
+    Raises
+    ------
+    ValueError
+        If a class is not one of them.
+    """
+    known = {
+        "Compact",
+        "Full-size",
+        "Mid-size",
+        "Minicompact",
+        "Minivan",
+        "Pickup truck: Small",
+        "Pickup truck: Standard",
+        "Special purpose vehicle",
+        "Sport utility vehicle",
+        "Sport utility vehicle: Small",
+        "Sport utility vehicle: Standard",
+        "Station wagon: Mid-size",
+        "Station wagon: Small",
+        "Subcompact",
+        "Two-seater",
+        "Van: Cargo",
+        "Van: Passenger",
+    }
+    unknown = sorted(set(classes) - known)
+    if unknown:
+        raise ValueError(f"Unknown NRCan vehicle classes {unknown}")
+    return classes
+
+
+def nrcan_unsplit_suv_check(ratings: pd.DataFrame) -> None:
+    """
+    Raise if a model year of `ratings` (columns `year` and `vehicle_class`) has both
+    the unsplit "Sport utility vehicle" class and the split small one: the unsplit
+    class takes the weight of both split ones, so it would count twice.
+    """
+    years = ratings.groupby("year")["vehicle_class"].agg(set)
+    both = [
+        int(year)
+        for year, names in years.items()
+        if {"Sport utility vehicle", "Sport utility vehicle: Small"} <= names
+    ]
+    if both:
+        raise ValueError(f"NRCan ratings with unsplit and split SUV classes in {both}")
+
+
 def get_nrcan_conventional_ratings(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     """
     Natural Resources Canada fuel consumption ratings of conventional light-duty
@@ -1058,8 +1345,15 @@ def get_nrcan_conventional_ratings(cache_config: GoldConnectorConfig) -> pd.Data
     electric and plug-in ones are separate datasets).
 
     Returns columns `year`, `make`, `model`, `vehicle_class` (NRCan's, e.g. "Mid-size",
-    "Sport utility vehicle: Small"), `fuel` ("X"/"Z" gasoline, "D" diesel, "E"
-    ethanol, "N" natural gas) and `consumption` (combined, L per 100 km).
+    "Sport utility vehicle: Small"; see `nrcan_vehicle_classes`), `fuel` (see
+    `nrcan_fuel`), `hybrid_in_name` (the model name says it is a hybrid: "Hybrid",
+    "MHEV" or "eTorque") and `consumption` (combined, L per 100 km).
+
+    Raises
+    ------
+    ValueError
+        If a fuel type or vehicle class is unknown, or a year has the unsplit and the
+        split SUV classes.
     """
     logger.debug("Loading cached NRCan fuel consumption ratings")
     names = [
@@ -1071,38 +1365,84 @@ def get_nrcan_conventional_ratings(cache_config: GoldConnectorConfig) -> pd.Data
     raw = pd.concat(
         [pd.read_parquet(cached_dataset_path(cache_config, name)) for name in names]
     )
-    return pd.DataFrame(
+    ratings = pd.DataFrame(
         {
             "year": raw["Model year"].astype(int).to_numpy(),
             "make": raw["Make"].to_numpy(),
             "model": raw["Model"].to_numpy(),
-            "vehicle_class": raw["Vehicle class"].to_numpy(),
-            "fuel": raw["Fuel type"].to_numpy(),
+            "vehicle_class": nrcan_vehicle_classes(raw["Vehicle class"]).to_numpy(),
+            "fuel": [nrcan_fuel(c) for c in raw["Fuel type"]],
+            "hybrid_in_name": raw["Model"]
+            .str.contains(r"(?i)\b(?:hybrid|MHEV|eTorque)\b", na=False)
+            .to_numpy(dtype=bool),
             "consumption": raw["Combined (L/100 km)"].astype(float).to_numpy(),
         }
     )
+    nrcan_unsplit_suv_check(ratings)
+    return ratings
+
+
+def epa_propulsion(atv_type: str | None) -> str:
+    """
+    The propulsion of an EPA fueleconomy.gov vehicle's `atvType`: "conventional" for
+    none, "hybrid", "plug_in_hybrid", "battery_electric" ("EV"), "flex_fuel" ("FFV"),
+    "bifuel" (CNG or LPG), "diesel", "natural_gas" ("CNG") or "fuel_cell" ("FCV",
+    "eFCV").
+
+    >>> epa_propulsion(None), epa_propulsion("Plug-in Hybrid")
+    ('conventional', 'plug_in_hybrid')
+
+    Raises
+    ------
+    ValueError
+        If the type is not one of them.
+    """
+    if atv_type is None or pd.isna(atv_type):
+        return "conventional"
+    types = {
+        "Hybrid": "hybrid",
+        "Plug-in Hybrid": "plug_in_hybrid",
+        "EV": "battery_electric",
+        "FFV": "flex_fuel",
+        "Bifuel (CNG)": "bifuel",
+        "Bifuel (LPG)": "bifuel",
+        "Diesel": "diesel",
+        "CNG": "natural_gas",
+        "FCV": "fuel_cell",
+        "eFCV": "fuel_cell",
+    }
+    if atv_type not in types:
+        raise ValueError(f"Unknown EPA vehicle type {atv_type!r}")
+    return types[atv_type]
 
 
 def get_epa_propulsion(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     """
     US EPA fueleconomy.gov vehicle list (cached as `fueleconomy_vehicles`): the
     propulsion of each model year, make and model on the US market, gasoline vehicles
-    only.
+    only (regular, midgrade or premium as the primary fuel).
 
-    Returns columns `year`, `make`, `model` and `propulsion` ("Hybrid",
-    "Plug-in Hybrid", "EV", ... or "" for a conventional vehicle).
+    Returns columns `year`, `make`, `model` and `propulsion` (see `epa_propulsion`).
+
+    Raises
+    ------
+    ValueError
+        If a vehicle type is unknown, or the list has no gasoline vehicle (a renamed
+        fuel).
     """
     logger.debug("Loading cached EPA fueleconomy.gov vehicles")
     raw = pd.read_parquet(cached_dataset_path(cache_config, "fueleconomy_vehicles"))
     raw = raw.loc[
         raw["fuelType1"].isin(["Regular Gasoline", "Premium Gasoline", "Midgrade Gasoline"])
     ]
+    if raw.empty:
+        raise ValueError("EPA fueleconomy.gov vehicles: no gasoline vehicle")
     return pd.DataFrame(
         {
             "year": raw["year"].astype(int).to_numpy(),
             "make": raw["make"].to_numpy(),
             "model": raw["model"].to_numpy(),
-            "propulsion": raw["atvType"].fillna("").to_numpy(),
+            "propulsion": [epa_propulsion(t) for t in raw["atvType"]],
         }
     )
 
@@ -1115,11 +1455,26 @@ def get_ldv_class_weights() -> pd.DataFrame:
     reviewed make and model crosswalk that stays outside the module).
 
     Returns columns `basis` ("nrcan" or "atb": the class naming), `ceud_class` ("Car"
-    or "Light Truck"), `vehicle_class` and `fit_active_stock`.
+    or "Light Truck"), `vehicle_class` and `fit_active_stock`. The NRCan ratings
+    before model year 2013 have a single "Sport utility vehicle" class: it is added
+    with the stock of the small and standard ones together (the split and unsplit
+    classes are never rated in the same year, see `nrcan_unsplit_suv_check`).
     """
     resource = files("canoe.transportation").joinpath("data/ldv_class_weights.csv")
     with resource.open("r", encoding="utf-8") as handle:
-        return pd.read_csv(handle)
+        weights = pd.read_csv(handle)
+    suvs = weights.loc[
+        (weights["basis"] == "nrcan")
+        & weights["vehicle_class"].isin(
+            ["Sport utility vehicle: Small", "Sport utility vehicle: Standard"]
+        )
+    ]
+    unsplit = (
+        suvs.groupby(["basis", "ceud_class"], as_index=False)["fit_active_stock"]
+        .sum()
+        .assign(vehicle_class="Sport utility vehicle")
+    )
+    return pd.concat([weights, unsplit[weights.columns]], ignore_index=True)
 
 
 def get_nrcan_bev_ratings(cache_config: GoldConnectorConfig) -> pd.DataFrame:
@@ -1128,8 +1483,13 @@ def get_nrcan_bev_ratings(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     light-duty vehicles, model years 2012 to 2026 (cached as
     `nrcan_fcr_battery_electric_2012_2026`).
 
-    Returns columns `year`, `make`, `model`, `vehicle_class`, `consumption` (combined,
-    kWh per 100 km) and `range` (km).
+    Returns columns `year`, `make`, `model`, `vehicle_class` (see
+    `nrcan_vehicle_classes`), `consumption` (combined, kWh per 100 km) and `range` (km).
+
+    Raises
+    ------
+    ValueError
+        If a vehicle class is unknown.
     """
     logger.debug("Loading cached NRCan battery-electric ratings")
     raw = pd.read_parquet(
@@ -1140,7 +1500,7 @@ def get_nrcan_bev_ratings(cache_config: GoldConnectorConfig) -> pd.DataFrame:
             "year": raw["Model year"].astype(int).to_numpy(),
             "make": raw["Make"].to_numpy(),
             "model": raw["Model"].to_numpy(),
-            "vehicle_class": raw["Vehicle class"].to_numpy(),
+            "vehicle_class": nrcan_vehicle_classes(raw["Vehicle class"]).to_numpy(),
             "consumption": raw["Combined (kWh/100 km)"].astype(float).to_numpy(),
             "range": raw["Range (km)"].astype(float).to_numpy(),
         }
@@ -1155,14 +1515,28 @@ def get_omega_sales(cache_config: GoldConnectorConfig) -> pd.DataFrame:
 
     Returns columns `market` ("Car" or "Light Truck"), `family` ("BEV" or "PHEV"),
     `range_mi` (on-road charge-depleting range, miles) and `sales`.
+
+    Raises
+    ------
+    ValueError
+        If a regulatory class is not "car" or "truck", or the fleet has no
+        battery-electric or no plug-in hybrid vehicle (a renamed powertrain type).
     """
     logger.debug("Loading cached EPA OMEGA baseline fleet")
     raw = pd.read_parquet(cached_dataset_path(cache_config, "epa_omega_baseline"))
-    raw = raw.loc[raw["powertrain_type"].isin(["BEV", "PHEV"])]
+    families = {"BEV": "BEV", "PHEV": "PHEV"}
+    markets = {"car": "Car", "truck": "Light Truck"}
+    raw = raw.loc[raw["powertrain_type"].isin(list(families))]
+    missing = sorted(set(families) - set(raw["powertrain_type"]))
+    unknown = sorted(set(raw["reg_class_id"]) - set(markets))
+    if missing or unknown:
+        raise ValueError(
+            f"EPA OMEGA baseline: no {missing} vehicles, unknown classes {unknown}"
+        )
     return pd.DataFrame(
         {
-            "market": raw["reg_class_id"].map({"car": "Car", "truck": "Light Truck"}).to_numpy(),
-            "family": raw["powertrain_type"].to_numpy(),
+            "market": [markets[c] for c in raw["reg_class_id"]],
+            "family": [families[t] for t in raw["powertrain_type"]],
             "range_mi": raw["onroad_charge_depleting_range_mi"].astype(float).to_numpy(),
             "sales": raw["sales"].astype(float).to_numpy(),
         }
@@ -1174,25 +1548,65 @@ def get_nrcan_phev_ratings(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     Natural Resources Canada fuel consumption ratings of plug-in hybrid light-duty
     vehicles, model years 2012 to 2026 (cached as `nrcan_fcr_plug_in_hybrid_2012_2026`).
 
-    Returns columns `year`, `make`, `model`, `vehicle_class`, `range` (electric range,
-    km), `fuel` (of the charge-sustaining mode: "X" regular, "Z" premium gasoline),
-    `cs` (charge-sustaining consumption, L per 100 km) and `cd` (the charge-depleting
-    text, e.g. "2.5 (22.3 kWh/100 km)").
+    Returns columns `year`, `make`, `model`, `vehicle_class` (see
+    `nrcan_vehicle_classes`), `range` (electric range, km), `fuel` (of the
+    charge-sustaining mode, see `nrcan_fuel`), `cs` (charge-sustaining consumption, L
+    per 100 km), and `cd_kwh` and `cd_litres` (electricity, kWh per 100 km, and fuel,
+    L per 100 km, of the charge-depleting mode; see `parse_charge_depleting`).
+
+    Raises
+    ------
+    ValueError
+        If a fuel type, vehicle class or charge-depleting text is unknown.
     """
     logger.debug("Loading cached NRCan plug-in hybrid ratings")
     raw = pd.read_parquet(
         cached_dataset_path(cache_config, "nrcan_fcr_plug_in_hybrid_2012_2026")
     )
+    cd = parse_charge_depleting(raw["Combined Le/100 km"].reset_index(drop=True))
     return pd.DataFrame(
         {
             "year": raw["Model year"].astype(int).to_numpy(),
             "make": raw["Make"].to_numpy(),
             "model": raw["Model"].to_numpy(),
-            "vehicle_class": raw["Vehicle class"].to_numpy(),
+            "vehicle_class": nrcan_vehicle_classes(raw["Vehicle class"]).to_numpy(),
             "range": raw["Range 1 (km)"].astype(float).to_numpy(),
-            "fuel": raw["Fuel type 2"].to_numpy(),
+            "fuel": [nrcan_fuel(c) for c in raw["Fuel type 2"]],
             "cs": raw["Combined (L/100 km)"].astype(float).to_numpy(),
-            "cd": raw["Combined Le/100 km"].to_numpy(),
+            "cd_kwh": cd["kwh"].to_numpy(),
+            "cd_litres": cd["litres"].to_numpy(),
+        }
+    )
+
+
+def parse_charge_depleting(text: pd.Series) -> pd.DataFrame:
+    """
+    The electricity (kWh per 100 km) and any fuel (L per 100 km) of the charge-
+    depleting mode in NRCan's "Combined Le/100 km" text: "2.5 (22.3 kWh/100 km)" is
+    electricity only, "4.3 ([22.3 kWh + 1.2 L]/100 km)" electricity and fuel.
+
+    >>> parse_charge_depleting(pd.Series(["2.5 (22.3 kWh/100 km)", "4.3 ([22.3 kWh + 1.2 L]/100 km)"])).values.tolist()
+    [[22.3, 0.0], [22.3, 1.2]]
+
+    Raises
+    ------
+    ValueError
+        If a text has neither form.
+    """
+    pattern = (
+        r"\s*[0-9.]+\s*\((?P<bracket>\[)?(?P<kwh>[0-9.]+)\s+kWh"
+        + r"(?(bracket)\s*\+\s*(?P<litres>[0-9.]+)\s+L\])\s*/\s*100\s*km\)\s*"
+    )
+    parsed = text.astype(str).str.extract(pattern)
+    bad = parsed["kwh"].isna()
+    if bad.any():
+        raise ValueError(
+            f"Unsupported NRCan charge-depleting text: {text[bad].iloc[0]!r}"
+        )
+    return pd.DataFrame(
+        {
+            "kwh": parsed["kwh"].astype(float),
+            "litres": parsed["litres"].fillna("0").astype(float),
         }
     )
 
@@ -1207,25 +1621,40 @@ def get_atb_phev(
     (light duty) and by class (medium and heavy duty; cached as
     `atb_transport_input_phev_uf_ldv` and `atb_transport_input_phev_uf_mdhd`).
 
-    Returns (inputs, light-duty utility factors, medium and heavy-duty ones). The
-    inputs have columns `trajectory`, `year`, `weight_category`, `vehicle_class`,
-    `detail`, `range_mi`, `cs` (mi/gge) and `cd` (Wh/mi) for light duty, and for medium
-    and heavy duty the contribution (`arb_share`, `epa55_share`, `epa65_share`), CS
-    (`*_cs`, mi/dge) and CD (`*_cd`, Wh/mi) of each driving cycle. The utility factors
-    have columns `range(mi)` and `phev_uf`, and `vehicle_class` and `phev_uf`.
+    Returns (inputs, light-duty utility factors, medium and heavy-duty ones). Only the
+    plug-in hybrids the model has a powertrain for are returned (see `atb_powertrain`:
+    the 35 and 50-mile light-duty ones and the diesel series medium and heavy-duty
+    one). The inputs have columns `trajectory`, `year`, `segment` ("light" or
+    "medium_heavy"), `vehicle_class` (the ATB's own name), `powertrain`,
+    `gallon_equivalent` ("gasoline" or "diesel": the fuel of the gallon of the fuel
+    economies), `range_mi`, `cs` (mi per gallon equivalent) and `cd` (Wh/mi) for light
+    duty, and for medium and heavy duty the contribution (`arb_share`, `epa55_share`,
+    `epa65_share`), CS (`*_cs`, mi per gallon equivalent) and CD (`*_cd`, Wh/mi) of
+    each driving cycle. The utility factors have columns `range_mi` and `uf`, and
+    `vehicle_class` and `uf`.
     """
     logger.debug("Loading cached NREL Transportation ATB plug-in hybrid inputs")
     raw = pd.read_parquet(
         cached_dataset_path(cache_config, "atb_transport_input_inputs_vehicles")
     )
     raw = raw.loc[raw["vehicle_powertrain"] == "Plug-in Hybrid"]
+    segments = [atb_segment(c) for c in raw["vehicle_weight_category"]]
+    powertrains = [atb_powertrain(s, d) for s, d in zip(segments, raw["vehicle_detail"])]
+    known = [p is not None for p in powertrains]
+    raw = raw.loc[known]
+    segments = [s for s, k in zip(segments, known) if k]
     inputs = pd.DataFrame(
         {
             "trajectory": raw["scenario"].to_numpy(),
             "year": raw["year"].astype(int).to_numpy(),
-            "weight_category": raw["vehicle_weight_category"].to_numpy(),
+            "segment": segments,
             "vehicle_class": raw["vehicle_class"].to_numpy(),
-            "detail": raw["vehicle_detail"].to_numpy(),
+            "powertrain": pd.Series(
+                [p for p in powertrains if p is not None], dtype=object
+            ),
+            "gallon_equivalent": [
+                "gasoline" if s == "light" else "diesel" for s in segments
+            ],
             "range_mi": raw["range(mi)"].astype(float).to_numpy(),
             "cs": raw["CS(mi/gge)"].astype(float).to_numpy(),
             "cd": raw["CD(Wh/mi)"].astype(float).to_numpy(),
@@ -1245,4 +1674,10 @@ def get_atb_phev(
     )
     ldv = pd.read_parquet(cached_dataset_path(cache_config, "atb_transport_input_phev_uf_ldv"))
     mdhd = pd.read_parquet(cached_dataset_path(cache_config, "atb_transport_input_phev_uf_mdhd"))
-    return inputs, ldv[["range(mi)", "phev_uf"]], mdhd[["vehicle_class", "phev_uf"]]
+    return (
+        inputs,
+        ldv.rename(columns={"range(mi)": "range_mi", "phev_uf": "uf"})[
+            ["range_mi", "uf"]
+        ],
+        mdhd.rename(columns={"phev_uf": "uf"})[["vehicle_class", "uf"]],
+    )

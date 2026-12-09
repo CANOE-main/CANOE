@@ -508,18 +508,23 @@ def motorcycle_stock(
 
 
 def bus_relative_consumption(
-    atb: pd.DataFrame, trajectory: str, year: int
+    atb: pd.DataFrame,
+    trajectory: str,
+    year: int,
+    transit_classes: dict[str, float],
 ) -> dict[tuple[TransportClass, Powertrain], float]:
     """
     Energy use per vehicle-km of each existing bus powertrain relative to diesel, to
     turn energy use by fuel into vehicle-km. The NREL ATB has no gasoline or
     natural gas buses, so they take diesel's (1, as the previous module); urban
     transit battery-electric buses take the ATB class 8 transit bus ratio (diesel
-    over battery-electric fuel economy, in miles per diesel gallon equivalent) of
+    over battery-electric fuel economy, in miles per gallon equivalent) of
     `trajectory` in `year`. Pairs not returned are 1.
 
     params:
     - atb: see `loaders.get_atb_vehicles`
+    - transit_classes: the ATB classes of the transit bus (the transit entry of
+      `atb_classes.bus_class_weights`); their mean ratio
 
     Raises
     ------
@@ -527,20 +532,25 @@ def bus_relative_consumption(
         If the ATB lacks the transit bus fuel economy of `trajectory` in `year`.
     """
     rows = atb.loc[
-        (atb["vehicle_class"] == "Class 8 Transit Heavy")
+        atb["vehicle_class"].isin(list(transit_classes))
         & (atb["trajectory"] == trajectory)
         & (atb["year"] == year)
-        & (atb["metric"] == "Fuel Economy (mi/dge)")
+        & (atb["metric"] == "fuel_economy")
     ]
-    economy = dict(zip(rows["detail"], rows["value"]))
-    diesel, electric = "Diesel ICE Vehicle", "Battery Electric Vehicle"
-    if diesel not in economy or electric not in economy:
-        raise ValueError(
-            f"ATB: no class 8 transit bus fuel economy ({trajectory}, {year})"
-        )
+    ratios = []
+    for name in transit_classes:
+        mine = rows.loc[rows["vehicle_class"] == name]
+        economy = dict(zip(mine["powertrain"], mine["value"]))
+        if Powertrain.Diesel not in economy or Powertrain.BatteryElectric not in economy:
+            raise ValueError(
+                f"ATB: no {name} fuel economy of both diesel and battery-electric "
+                + f"({trajectory}, {year})"
+            )
+        ratios.append(economy[Powertrain.Diesel] / economy[Powertrain.BatteryElectric])
     return {
-        (TransportClass.TransitBuses, Powertrain.BatteryElectric): economy[diesel]
-        / economy[electric]
+        (TransportClass.TransitBuses, Powertrain.BatteryElectric): float(
+            sum(w * r for w, r in zip(transit_classes.values(), ratios))
+        )
     }
 
 
@@ -569,12 +579,12 @@ def bus_powertrain_shares(
     """
     P = Powertrain
     fuels = {
-        "Motor Gasoline": P.Gasoline,
-        "Ethanol": P.Gasoline,
-        "Diesel Fuel Oil": P.Diesel,
-        "Biodiesel Fuel": P.Diesel,
-        "Natural Gas": P.CompressedNaturalGas,
-        "Electricity": P.BatteryElectric,
+        "gasoline": P.Gasoline,
+        "ethanol": P.Gasoline,
+        "diesel": P.Diesel,
+        "biodiesel": P.Diesel,
+        "natural_gas": P.CompressedNaturalGas,
+        "electricity": P.BatteryElectric,
     }
     rows = energy.loc[energy["fuel"].isin(list(fuels)) & (energy["value"] > 0)]
     rows = rows.assign(powertrain=rows["fuel"].map(fuels))

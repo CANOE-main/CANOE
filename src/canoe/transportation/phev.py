@@ -10,7 +10,6 @@ fuel (1 - UF) × the CS one (plus any fuel the CD mode burns, for NRCan ratings)
 energy of both adds at the HHV of the fuel and 3.6 MJ per kWh.
 """
 
-import re
 
 import numpy as np
 import pandas as pd
@@ -45,8 +44,8 @@ def atb_phev_energy(
     - inputs: see `loaders.get_atb_phev`
     - uf_ldv, uf_mdhd: the ATB utility factors, by range and by class
 
-    Returns columns `year`, `weight_category`, `vehicle_class`, `range_mi`, `uf`,
-    `fuel_mj` and `electricity_mj`.
+    Returns columns `year`, `segment`, `vehicle_class`, `powertrain`, `uf`, `fuel_mj`
+    and `electricity_mj`.
 
     Raises
     ------
@@ -54,18 +53,15 @@ def atb_phev_energy(
         If a class has no utility factor, or the cycle contributions do not sum to 1.
     """
     rows = inputs.loc[inputs["trajectory"] == trajectory]
-    ranges = uf_ldv.sort_values("range(mi)")
-    results: list[tuple[int, str, str, float, float, float, float]] = []
+    ranges = uf_ldv.sort_values("range_mi")
+    results: list[tuple[int, str, str, Powertrain, float, float, float]] = []
     for row in rows.itertuples():
-        if row.weight_category == "Light Duty":
-            if "Extended Range" not in row.detail or row.range_mi not in (35.0, 50.0):
-                continue
-            uf = float(np.interp(row.range_mi, ranges["range(mi)"], ranges["phev_uf"]))
-            economy, electricity, fuel = row.cs, row.cd, "gasoline"
+        fuel = row.gallon_equivalent
+        if row.segment == "light":
+            uf = float(np.interp(row.range_mi, ranges["range_mi"], ranges["uf"]))
+            economy, electricity = row.cs, row.cd
         else:
-            if row.detail != "Diesel Series Plug-in Hybrid Electric Vehicle":
-                continue
-            matched = uf_mdhd.loc[uf_mdhd["vehicle_class"] == row.vehicle_class, "phev_uf"]
+            matched = uf_mdhd.loc[uf_mdhd["vehicle_class"] == row.vehicle_class, "uf"]
             if matched.empty:
                 raise ValueError(f"No ATB PHEV utility factor for {row.vehicle_class}")
             uf = float(matched.iloc[0])
@@ -78,13 +74,12 @@ def atb_phev_energy(
             electricity = sum(
                 w * cd for w, cd in zip(contribution, [row.arb_cd, row.epa55_cd, row.epa65_cd])
             )
-            fuel = "diesel"
         results.append(
             (
                 int(row.year),
-                row.weight_category,
+                row.segment,
                 row.vehicle_class,
-                float(row.range_mi),
+                row.powertrain,
                 uf,
                 (1 - uf) / economy * HHV[fuel] * GALLON / MILE,
                 uf * electricity * 0.0036 / MILE,
@@ -94,9 +89,9 @@ def atb_phev_energy(
         results,
         columns=[
             "year",
-            "weight_category",
+            "segment",
             "vehicle_class",
-            "range_mi",
+            "powertrain",
             "uf",
             "fuel_mj",
             "electricity_mj",
@@ -118,21 +113,19 @@ def ldv_phev_atb(
     ValueError
         If a size class lacks a plug-in hybrid some other one has.
     """
-    light = energy.loc[energy["weight_category"] == "Light Duty"]
-    technologies = {
-        35.0: Powertrain.GasolinePlugInHybrid35,
-        50.0: Powertrain.GasolinePlugInHybrid50,
-    }
+    light = energy.loc[energy["segment"] == "light"]
     result: dict[tuple[str, Powertrain, int], tuple[float, float]] = {}
     for ceud, group in weights.loc[weights["basis"] == "atb"].groupby("ceud_class"):
         stock = group.set_index("vehicle_class")["fit_active_stock"].astype(float)
         share = stock / stock.sum()
         mine = light.loc[light["vehicle_class"].isin(list(share.index))]
-        for (range_mi, year), cell in mine.groupby(["range_mi", "year"]):
+        for (powertrain, year), cell in mine.groupby(["powertrain", "year"]):
             if sorted(cell["vehicle_class"]) != sorted(share.index):
-                raise ValueError(f"ATB PHEV {year}: {range_mi} mi lacks some {ceud} classes")
+                raise ValueError(
+                    f"ATB PHEV {year}: {powertrain.value} lacks some {ceud} classes"
+                )
             weight = cell["vehicle_class"].map(share).to_numpy()
-            result[(str(ceud), technologies[float(range_mi)], int(year))] = (
+            result[(str(ceud), powertrain, int(year))] = (
                 float(np.sum(weight * (cell["fuel_mj"] + cell["electricity_mj"]))),
                 float(np.sum(weight * cell["electricity_mj"])),
             )
@@ -152,7 +145,7 @@ def heavy_phev_atb(
         If a class has no plug-in hybrid in a year the others have.
     """
     heavy = energy.loc[
-        (energy["weight_category"] != "Light Duty")
+        (energy["segment"] == "medium_heavy")
         & energy["vehicle_class"].isin(list(weights))
     ]
     result: dict[int, tuple[float, float]] = {}
@@ -170,41 +163,29 @@ def heavy_phev_atb(
 def ldv_utility_factors(energy: pd.DataFrame) -> dict[Powertrain, float]:
     """The utility factor of each light-duty range technology (see
     `atb_phev_energy`)."""
-    light = energy.loc[energy["weight_category"] == "Light Duty"]
-    technologies = {
-        35.0: Powertrain.GasolinePlugInHybrid35,
-        50.0: Powertrain.GasolinePlugInHybrid50,
-    }
+    light = energy.loc[energy["segment"] == "light"]
     return {
-        technologies[float(r)]: float(light.loc[light["range_mi"] == r, "uf"].iloc[0])
-        for r in technologies
+        powertrain: float(light.loc[light["powertrain"] == powertrain, "uf"].iloc[0])
+        for powertrain in (
+            Powertrain.GasolinePlugInHybrid35,
+            Powertrain.GasolinePlugInHybrid50,
+        )
     }
 
 
-def bus_phev_weights() -> dict[TransportClass, dict[str, float]]:
-    """The ATB classes of each bus class and their weights: the school bus is the mean
-    of the class 3 and class 7 school buses, the transit bus the class 8 transit bus
-    (there is no intercity plug-in hybrid)."""
-    return {
-        TransportClass.SchoolBuses: {
-            "Class 3 Medium School": 0.5,
-            "Class 7 Medium School": 0.5,
-        },
-        TransportClass.TransitBuses: {"Class 8 Transit Heavy": 1.0},
-    }
-
-
-def bus_phev_consumption(energy: pd.DataFrame) -> pd.DataFrame:
+def bus_phev_consumption(
+    energy: pd.DataFrame, weights: dict[TransportClass, dict[str, float]]
+) -> pd.DataFrame:
     """
     Energy per vehicle-km (MJ) of the school and transit bus plug-in hybrid (diesel)
-    by year, like `efficiencies.bus_atb_consumption`: the school bus is the mean of
-    the ATB class 3 and class 7 school buses, the transit bus the class 8 transit bus.
+    by year, like `efficiencies.bus_atb_consumption`: the mean of the ATB classes of
+    each bus class in `weights` (see `atb_classes.bus_class_weights`).
 
     Returns columns `transport_class`, `powertrain`, `year` and `consumption`.
     """
     rows = [
         (transport_class, Powertrain.DieselPlugInHybrid, year, total)
-        for transport_class, weights in bus_phev_weights().items()
+        for transport_class, weights in weights.items()
         for year, (total, _) in heavy_phev_atb(energy, weights).items()
     ]
     return pd.DataFrame(
@@ -232,38 +213,6 @@ def electricity_share(by_year: dict[int, tuple[float, float]], years: list[int])
     return float(np.mean([by_year[y][1] / by_year[y][0] for y in years]))
 
 
-def parse_charge_depleting(text: pd.Series) -> pd.DataFrame:
-    """
-    The electricity (kWh per 100 km) and any fuel (L per 100 km) of the charge-
-    depleting mode in NRCan's "Combined Le/100 km" text: "2.5 (22.3 kWh/100 km)" is
-    electricity only, "4.3 ([22.3 kWh + 1.2 L]/100 km)" electricity and fuel.
-
-    >>> parse_charge_depleting(pd.Series(["2.5 (22.3 kWh/100 km)", "4.3 ([22.3 kWh + 1.2 L]/100 km)"])).values.tolist()
-    [[22.3, 0.0], [22.3, 1.2]]
-
-    Raises
-    ------
-    ValueError
-        If a text has neither form.
-    """
-    pattern = (
-        r"\s*[0-9.]+\s*\((?P<bracket>\[)?(?P<kwh>[0-9.]+)\s+kWh"
-        + r"(?(bracket)\s*\+\s*(?P<litres>[0-9.]+)\s+L\])\s*/\s*100\s*km\)\s*"
-    )
-    parsed = text.astype(str).str.extract(pattern)
-    bad = parsed["kwh"].isna()
-    if bad.any():
-        raise ValueError(
-            f"Unsupported NRCan charge-depleting text: {text[bad].iloc[0]!r}"
-        )
-    return pd.DataFrame(
-        {
-            "kwh": parsed["kwh"].astype(float),
-            "litres": parsed["litres"].fillna("0").astype(float),
-        }
-    )
-
-
 def classify_phev_ratings(
     ratings: pd.DataFrame, utility_factor: dict[Powertrain, float]
 ) -> pd.DataFrame:
@@ -282,7 +231,8 @@ def classify_phev_ratings(
 
     >>> ratings = pd.DataFrame({
     ...     "year": [2022], "make": ["A"], "model": ["B"], "vehicle_class": ["Compact"],
-    ...     "range": [80.0], "fuel": ["X"], "cs": [5.0], "cd": ["2.5 (20.0 kWh/100 km)"],
+    ...     "range": [80.0], "fuel": ["gasoline"], "cs": [5.0], "cd_kwh": [20.0],
+    ...     "cd_litres": [0.0],
     ... })
     >>> uf = {Powertrain.GasolinePlugInHybrid35: 0.5, Powertrain.GasolinePlugInHybrid50: 0.5}
     >>> float(round(classify_phev_ratings(ratings, uf)["mj"].iloc[0], 4))
@@ -291,7 +241,7 @@ def classify_phev_ratings(
     Raises
     ------
     ValueError
-        If a range technology has no utility factor.
+        If a range technology has no utility factor, or a fuel is not gasoline.
     """
     from .ev_ranges import range_bucket
 
@@ -300,12 +250,11 @@ def classify_phev_ratings(
     missing = set(rows["powertrain"]) - set(utility_factor)
     if missing:
         raise ValueError(f"No ATB utility factor for {sorted(p.value for p in missing)}")
-    uf = rows["powertrain"].map(utility_factor)
-    cd = parse_charge_depleting(rows["cd"])
-    hhv = rows["fuel"].map({"X": HHV["gasoline"], "Z": HHV["gasoline"]})
-    if hhv.isna().any():
+    if set(rows["fuel"]) - {"gasoline"}:
         raise ValueError("NRCan plug-in hybrid with a fuel other than gasoline")
+    uf = rows["powertrain"].map(utility_factor)
     rows["mj"] = (
-        uf * cd["kwh"] * 3.6 + (uf * cd["litres"] + (1 - uf) * rows["cs"]) * hhv
+        uf * rows["cd_kwh"] * 3.6
+        + (uf * rows["cd_litres"] + (1 - uf) * rows["cs"]) * HHV["gasoline"]
     ) / 100
     return rows[["year", "make", "model", "vehicle_class", "powertrain", "mj"]]

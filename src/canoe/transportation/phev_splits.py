@@ -15,20 +15,72 @@ import pandas as pd
 from canoe.common import CANOEFuel, CANOEProvince
 
 from .ldv_efficiencies import ceud_class
-from .phev import (
-    bus_phev_weights,
-    electricity_share,
-    heavy_phev_atb,
-    ldv_phev_atb,
-)
+from .phev import electricity_share, heavy_phev_atb, ldv_phev_atb
 from .technology_catalog import Powertrain, TransportClass
+
+
+def phev_electricity_share(
+    region: CANOEProvince,
+    transport_class: TransportClass,
+    powertrain: Powertrain,
+    energy: pd.DataFrame,
+    ldv_weights: pd.DataFrame,
+    heavy_weights: dict[tuple[CANOEProvince, TransportClass], dict[str, float]],
+    range_shares: dict[tuple[str, str], dict[Powertrain, float]],
+    years: list[int],
+) -> float:
+    """
+    Share of the energy of a plug-in hybrid technology that is electricity: see the
+    module docstring.
+
+    params:
+    - energy, ldv_weights, range_shares, years: see `phev_input_splits`
+    - heavy_weights: the ATB classes of each medium and heavy-duty class (trucks, by
+      province, and buses; see `efficiencies.truck_class_weights`) and their weights
+
+    Raises
+    ------
+    ValueError
+        If the technology is not a light-duty, bus or truck plug-in hybrid, or the ATB
+        lacks a year.
+    """
+    if powertrain == Powertrain.DieselPlugInHybrid:
+        if (region, transport_class) not in heavy_weights:
+            raise ValueError(
+                f"No plug-in hybrid weights for {transport_class.value} {powertrain.value}"
+            )
+        weights = heavy_weights[(region, transport_class)]
+        return electricity_share(heavy_phev_atb(energy, weights), years)
+    market = ceud_class(transport_class)
+    if powertrain in (
+        Powertrain.GasolinePlugInHybrid35,
+        Powertrain.GasolinePlugInHybrid50,
+    ):
+        parts = {powertrain: 1.0}
+    elif powertrain in (
+        Powertrain.GasolinePlugInHybrid,
+        Powertrain.GasolinePlugInHybridArchetype,
+    ):
+        parts = {q: s for q, s in range_shares[(market, "PHEV")].items() if s > 0}
+    else:
+        raise ValueError(f"{powertrain.value} is not a plug-in hybrid")
+    light = ldv_phev_atb(energy, ldv_weights)
+    by_year = {
+        y: (
+            sum(s * light[(market, q, y)][0] for q, s in parts.items()),
+            sum(s * light[(market, q, y)][1] for q, s in parts.items()),
+        )
+        for y in years
+        if all((market, q, y) in light for q in parts)
+    }
+    return electricity_share(by_year, years)
 
 
 def phev_input_splits(
     splits: pd.DataFrame,
     energy: pd.DataFrame,
     ldv_weights: pd.DataFrame,
-    truck_weights: dict[tuple[CANOEProvince, TransportClass], dict[str, float]],
+    heavy_weights: dict[tuple[CANOEProvince, TransportClass], dict[str, float]],
     range_shares: dict[tuple[str, str], dict[Powertrain, float]],
     years: list[int],
 ) -> pd.DataFrame:
@@ -41,7 +93,7 @@ def phev_input_splits(
       `CANOEFuel`) and `share`
     - energy: see `phev.atb_phev_energy`
     - ldv_weights: see `loaders.get_ldv_class_weights`
-    - truck_weights: see `efficiencies.truck_class_weights`
+    - heavy_weights: see `phev_electricity_share`
     - range_shares: see `ev_ranges.omega_range_shares`
     - years: the years the mean is taken over (first and last projection year)
 
@@ -51,51 +103,22 @@ def phev_input_splits(
         If a plug-in hybrid of `splits` is not a light-duty, bus or truck one, or the ATB
         lacks a year.
     """
-    light = ldv_phev_atb(energy, ldv_weights)
-    cache: dict[tuple, float] = {}
-
-    def electricity(region: CANOEProvince, c: TransportClass, p: Powertrain) -> float:
-        if p == Powertrain.DieselPlugInHybrid:
-            if c in bus_phev_weights():
-                key = (c, p)
-                weights = bus_phev_weights()[c]
-            elif (region, c) in truck_weights:
-                key = (region, c, p)
-                weights = truck_weights[(region, c)]
-            else:
-                raise ValueError(f"No plug-in hybrid weights for {c.value} {p.value}")
-            if key not in cache:
-                cache[key] = electricity_share(heavy_phev_atb(energy, weights), years)
-            return cache[key]
-        market = ceud_class(c)
-        if p in (Powertrain.GasolinePlugInHybrid35, Powertrain.GasolinePlugInHybrid50):
-            parts = {p: 1.0}
-        elif p in (
-            Powertrain.GasolinePlugInHybrid,
-            Powertrain.GasolinePlugInHybridArchetype,
-        ):
-            parts = {q: s for q, s in range_shares[(market, "PHEV")].items() if s > 0}
-        else:
-            raise ValueError(f"{p.value} is not a plug-in hybrid")
-        by_year = {
-            y: (
-                sum(s * light[(market, q, y)][0] for q, s in parts.items()),
-                sum(s * light[(market, q, y)][1] for q, s in parts.items()),
-            )
-            for y in years
-            if all((market, q, y) in light for q in parts)
-        }
-        return electricity_share(by_year, years)
-
-    shares = [
-        (
-            electricity(r.region, r.transport_class, r.powertrain)
-            if r.fuel == CANOEFuel.Electricity
-            else 1 - electricity(r.region, r.transport_class, r.powertrain)
+    shares = {
+        key: phev_electricity_share(
+            *key, energy, ldv_weights, heavy_weights, range_shares, years
         )
-        for r in splits.itertuples()
-    ]
-    return splits.assign(share=shares)
+        for key in set(
+            zip(splits["region"], splits["transport_class"], splits["powertrain"])
+        )
+    }
+    return splits.assign(
+        share=[
+            shares[(r.region, r.transport_class, r.powertrain)]
+            if r.fuel == CANOEFuel.Electricity
+            else 1 - shares[(r.region, r.transport_class, r.powertrain)]
+            for r in splits.itertuples()
+        ]
+    )
 
 
 def phev_input_split_notes(years: list[int]) -> str:

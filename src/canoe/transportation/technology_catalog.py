@@ -234,6 +234,18 @@ class Powertrain(StrEnum):
         }
         return families.get(self)
 
+    def is_battery_electric(self) -> bool:
+        """Battery-electric vehicle of any range (the representative one too).
+
+        >>> Powertrain.BatteryElectric300.is_battery_electric()
+        True
+        >>> Powertrain.DieselPlugInHybrid.is_battery_electric()
+        False
+        """
+        return self == Powertrain.BatteryElectric or (
+            self.range_family() == Powertrain.BatteryElectric
+        ) or self == Powertrain.BatteryElectricArchetype
+
     def is_plug_in_hybrid(self) -> bool:
         """Plug-in hybrid electric vehicle."""
         return self in (

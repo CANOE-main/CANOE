@@ -44,11 +44,12 @@ def classify_ratings(ratings: pd.DataFrame, epa: pd.DataFrame) -> pd.DataFrame:
     """
     Powertrain and energy per vehicle-km (MJ, at the GREET HHV of the fuel) of the
     conventional ratings. Gasoline vehicles are hybrids if the model name says so
-    ("Hybrid", "MHEV" or "eTorque") or if the EPA lists the same model year, make and
-    model (compared without punctuation or case) only as hybrids. A gasoline vehicle
-    that is neither named a hybrid nor listed by the EPA as a conventional or hybrid
-    one is left out, since its propulsion is unknown. Ethanol, natural gas and
-    special purpose vehicles are left out too.
+    (`hybrid_in_name`) or if the EPA lists the same model year, make and model
+    (compared without punctuation or case) only as hybrids. A gasoline vehicle that is
+    neither named a hybrid nor listed by the EPA as other than battery-electric or
+    plug-in hybrid is left out, since its propulsion is unknown. Ethanol and natural
+    gas vehicles are left out too (special purpose vehicles are kept here and count
+    for nothing in `class_ratings`, having no fleet weight).
 
     params:
     - ratings: see `loaders.get_nrcan_conventional_ratings`
@@ -60,41 +61,35 @@ def classify_ratings(ratings: pd.DataFrame, epa: pd.DataFrame) -> pd.DataFrame:
     >>> ratings = pd.DataFrame({
     ...     "year": [2020] * 4, "make": ["A", "B", "C", "D"],
     ...     "model": ["Car", "Camry Hybrid", "Prius", "Mystery"],
-    ...     "vehicle_class": ["Compact"] * 4, "fuel": ["X", "X", "X", "X"],
+    ...     "vehicle_class": ["Compact"] * 4, "fuel": ["gasoline"] * 4,
+    ...     "hybrid_in_name": [False, True, False, False],
     ...     "consumption": [10.0, 5.0, 4.0, 8.0],
     ... })
     >>> epa = pd.DataFrame({
     ...     "year": [2020, 2020], "make": ["A", "c"], "model": ["Car", "PRIUS"],
-    ...     "propulsion": ["", "Hybrid"],
+    ...     "propulsion": ["conventional", "hybrid"],
     ... })
     >>> classify_ratings(ratings, epa)[["model", "powertrain"]].values.tolist()
     [['Car', <Powertrain.Gasoline: 'GSL'>], ['Camry Hybrid', <Powertrain.GasolineHybrid: 'GSL_HEV'>], ['Prius', <Powertrain.GasolineHybrid: 'GSL_HEV'>]]
     """
-    gasoline_hhv, diesel_hhv = 33.568202923012876, 38.59941622386618  # MJ per litre
+    hhv = {"gasoline": 33.568202923012876, "diesel": 38.59941622386618}  # MJ per litre
 
     def normalised(values: pd.Series) -> pd.Series:
         return values.fillna("").astype(str).str.lower().str.replace(r"[^a-z0-9]", "", regex=True)
 
-    eligible = epa.loc[~epa["propulsion"].isin(["EV", "Plug-in Hybrid"])]
+    eligible = epa.loc[~epa["propulsion"].isin(["battery_electric", "plug_in_hybrid"])]
     labels = (
         eligible.assign(make=normalised(eligible["make"]), model=normalised(eligible["model"]))
         .groupby(["year", "make", "model"])["propulsion"]
         .agg(lambda values: frozenset(values))
     )
-    rows = ratings.loc[
-        ratings["fuel"].isin(["X", "Z", "D"])
-        & (ratings["vehicle_class"] != "Special purpose vehicle")
-    ].copy()
+    rows = ratings.loc[ratings["fuel"].isin(list(hhv))].copy()
     keys = list(zip(rows["year"], normalised(rows["make"]), normalised(rows["model"])))
     listed = [labels.get(k, frozenset()) for k in keys]
-    named = (
-        rows["model"]
-        .str.contains(r"(?i)\b(?:hybrid|MHEV|eTorque)\b", na=False)
-        .to_numpy(dtype=bool)
-    )
-    hybrid = np.array([s == {"Hybrid"} for s in listed], dtype=bool)
+    named = rows["hybrid_in_name"].to_numpy(dtype=bool)
+    hybrid = np.array([s == {"hybrid"} for s in listed], dtype=bool)
     resolved = np.array([len(s) > 0 for s in listed], dtype=bool)
-    gasoline = rows["fuel"].isin(["X", "Z"]).to_numpy(dtype=bool)
+    gasoline = (rows["fuel"] == "gasoline").to_numpy(dtype=bool)
     keep = ~gasoline | named | resolved
     rows = rows.loc[keep]
     gasoline, named, hybrid = gasoline[keep], named[keep], hybrid[keep]
@@ -106,7 +101,7 @@ def classify_ratings(ratings: pd.DataFrame, epa: pd.DataFrame) -> pd.DataFrame:
         else Powertrain.Gasoline
         for g, n, h in zip(gasoline, named, hybrid)
     ]
-    rows["mj"] = rows["consumption"] * np.where(gasoline, gasoline_hhv, diesel_hhv) / 100
+    rows["mj"] = rows["consumption"] * rows["fuel"].map(hhv) / 100
     return rows[["year", "make", "model", "vehicle_class", "powertrain", "mj"]].reset_index(
         drop=True
     )
@@ -123,9 +118,8 @@ def class_ratings(
        year, so that a model with many trims does not count more.
     2. The median of the models of each size class.
     3. The mean of the size classes weighted by the Ontario registered fleet, over the
-       classes with a rating that year (the weights are renormalised). An unsplit
-       "Sport utility vehicle" class (the ratings before 2011) takes the weight of the
-       small and standard ones together.
+       classes with a rating that year (the weights are renormalised). Classes without
+       a weight count for nothing.
 
     params:
     - weights: see `loaders.get_ldv_class_weights`, the `basis == "nrcan"` rows
@@ -139,16 +133,7 @@ def class_ratings(
     result: dict[tuple[str, Powertrain, int], float] = {}
     for ceud, group in weights.loc[weights["basis"] == "nrcan"].groupby("ceud_class"):
         stock = group.set_index("vehicle_class")["fit_active_stock"].astype(float)
-        stock["Sport utility vehicle"] = stock.get(
-            "Sport utility vehicle: Small", 0.0
-        ) + stock.get("Sport utility vehicle: Standard", 0.0)
         for (year, powertrain), cell in classes.groupby(["year", "powertrain"]):
-            if {"Sport utility vehicle", "Sport utility vehicle: Small"} <= set(
-                cell["vehicle_class"]
-            ):
-                raise ValueError(
-                    f"Unsplit and split SUV ratings together in {year}: needs review"
-                )
             weight = cell["vehicle_class"].map(stock).fillna(0.0)
             if weight.sum() > 0:
                 result[(str(ceud), powertrain, int(year))] = float(
@@ -173,36 +158,30 @@ def ldv_atb_consumption(
     ValueError
         If a size class lacks a powertrain in a year the others have.
     """
-    details = {
-        "Gasoline ICE Vehicle (spark ignition)": Powertrain.Gasoline,
-        "Diesel Conventional Compression Ignition Vehicle": Powertrain.Diesel,
-        "Compressed Natural Gas Conventional Vehicle": Powertrain.CompressedNaturalGas,
-        "Gasoline Power Split Hybrid Electric Vehicle": Powertrain.GasolineHybrid,
-        "Hydrogen Fuel Cell Electric Vehicle": Powertrain.FuelCell400,
-        "Battery Electric Vehicle (150-mile range)": Powertrain.BatteryElectric150,
-        "Battery Electric Vehicle (200-mile range)": Powertrain.BatteryElectric200,
-        "Battery Electric Vehicle (300-mile range)": Powertrain.BatteryElectric300,
-        "Battery Electric Vehicle (400-mile range)": Powertrain.BatteryElectric400,
-    }
     economy = atb.loc[
         (atb["trajectory"] == trajectory)
-        & (atb["weight_category"] == "Light Duty")
-        & (atb["metric"] == "Fuel Economy (mi/gge)")
-        & atb["detail"].isin(list(details))
+        & (atb["segment"] == "light")
+        & (atb["metric"] == "fuel_economy")
+        & ~atb["powertrain"].isin(
+            [Powertrain.GasolinePlugInHybrid35, Powertrain.GasolinePlugInHybrid50]
+        )
     ]
     result: dict[tuple[str, Powertrain, int], float] = {}
     for ceud, group in weights.loc[weights["basis"] == "atb"].groupby("ceud_class"):
         stock = group.set_index("vehicle_class")["fit_active_stock"].astype(float)
         share = stock / stock.sum()
         mine = economy.loc[economy["vehicle_class"].isin(list(share.index))]
-        for (detail, year), cell in mine.groupby(["detail", "year"]):
+        for (powertrain, year), cell in mine.groupby(["powertrain", "year"]):
             if sorted(cell["vehicle_class"]) != sorted(share.index):
-                raise ValueError(f"ATB {trajectory} {year}: {detail} lacks some {ceud} classes")
-            electric = "Battery Electric" in str(detail)
-            result[(str(ceud), details[str(detail)], int(year))] = float(
+                raise ValueError(
+                    f"ATB {trajectory} {year}: {powertrain.value} lacks some {ceud} classes"
+                )
+            result[(str(ceud), powertrain, int(year))] = float(
                 sum(
                     share[row.vehicle_class]
-                    * atb_energy_per_km(row.value, electric, "gasoline")
+                    * atb_energy_per_km(
+                        row.value, powertrain.is_battery_electric(), row.gallon_equivalent
+                    )
                     for row in cell.itertuples()
                 )
             )

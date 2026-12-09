@@ -8,6 +8,8 @@ from canoe_schema.v4_0 import DataSet
 from loguru import logger
 
 from canoe.common import CANOEModuleOutput, CANOESector, atomic_transaction
+from canoe.common.currency import currency_conversion_factor
+from canoe.common.loaders import get_exchange_and_inflation_tables
 from canoe.common.naming import DatasetIdentifier
 from canoe.common.projections import (
     DemandProjectionPoint,
@@ -15,16 +17,9 @@ from canoe.common.projections import (
     growth_by_period,
     growth_notes,
 )
-from canoe.common.currency import currency_conversion_factor
-from canoe.common.loaders import get_exchange_and_inflation_tables
 from canoe.common.time_slices import TimeSlice
 
-from .purchase_costs import (
-    investment_cost_notes,
-    ldv_atb_prices,
-    mhdv_prices_by_class,
-    road_investment_costs,
-)
+from .atb_classes import bus_class_weights, medium_heavy_classes, with_bus_weights
 from .demand import (
     base_year_demands,
     car_growth_by_period,
@@ -60,21 +55,7 @@ from .entities import (
     build_range_group,
     build_vehicle_technologies,
 )
-from .lifetimes import (
-    bus_lifetimes,
-    lifetime_notes,
-    survival_curve_notes,
-    vehicle_lifetimes,
-)
 from .ev_ranges import classify_bev_ratings, omega_range_shares
-from .phev import (
-    atb_phev_energy,
-    bus_phev_consumption,
-    classify_phev_ratings,
-    ldv_phev_atb,
-    ldv_utility_factors,
-)
-from .phev_splits import phev_input_split_notes, phev_input_splits
 from .ldv_efficiencies import (
     class_ratings,
     classify_ratings,
@@ -83,7 +64,14 @@ from .ldv_efficiencies import (
     ldv_efficiencies,
     ldv_efficiency_notes,
 )
+from .lifetimes import (
+    bus_lifetimes,
+    lifetime_notes,
+    survival_curve_notes,
+    vehicle_lifetimes,
+)
 from .loaders import (
+    atb_price_basis,
     ceud_bus_energy,
     ceud_ldv_distance,
     ceud_offroad_energy,
@@ -93,28 +81,42 @@ from .loaders import (
     ceud_road_fleet,
     ceud_road_use,
     ceud_truck_use,
+    get_atb_phev,
     get_atb_vehicles,
     get_bus_useful_life,
     get_epa_propulsion,
     get_freight_trucking,
-    get_ldv_class_weights,
     get_gcam_motorcycle_intensity,
+    get_ldv_class_weights,
     get_manual_lifetimes,
     get_manual_offroad_efficiencies,
     get_moves_survival_rates,
     get_mto_gvwr_counts,
-    get_nrcan_bev_ratings,
-    get_nrcan_conventional_ratings,
-    get_omega_sales,
-    get_nrcan_phev_ratings,
-    get_atb_phev,
     get_mto_model_years,
     get_nems_scrappage_rates,
     get_new_registrations,
     get_nhtsa_survival,
+    get_nrcan_bev_ratings,
+    get_nrcan_conventional_ratings,
+    get_nrcan_phev_ratings,
+    get_omega_sales,
     get_regen_intercity_efficiency,
     get_vehicle_registrations,
     read_ceud_transportation,
+)
+from .phev import (
+    atb_phev_energy,
+    bus_phev_consumption,
+    classify_phev_ratings,
+    ldv_phev_atb,
+    ldv_utility_factors,
+)
+from .phev_splits import phev_input_split_notes, phev_input_splits
+from .purchase_costs import (
+    investment_cost_notes,
+    ldv_atb_prices,
+    mhdv_prices_by_class,
+    road_investment_costs,
 )
 from .stocks import (
     bus_powertrain_shares,
@@ -130,6 +132,7 @@ from .stocks import (
 )
 from .survival import class_survival_curves, survival_curves, survival_with_tail
 from .technology_catalog import (
+    TransportClass,
     TransportDemand,
     infrastructure_technologies,
     range_groups,
@@ -322,15 +325,19 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             reference_year=first_period,
             extrapolate=extrapolate,
         )
+        atb = get_atb_vehicles(cfg.data_cache_config)
+        atb_classes = medium_heavy_classes(atb)
+        bus_weights = bus_class_weights(atb_classes)
         buses = bus_stock(
             fleet,
             mto_age_shares(model_years, "BUS", report_year, first_period),
             bus_powertrain_shares(
                 ceud_bus_energy(ceud),
                 bus_relative_consumption(
-                    get_atb_vehicles(cfg.data_cache_config),
+                    atb,
                     cfg.atb_efficiency_trajectory,
                     first_period,
+                    bus_weights[TransportClass.TransitBuses],
                 ),
             ),
             lifetime,
@@ -436,7 +443,6 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 ]
             ),
         )
-        atb = get_atb_vehicles(cfg.data_cache_config)
         ldv_weights = get_ldv_class_weights()
         omega_shares = omega_range_shares(get_omega_sales(cfg.data_cache_config))
         phev_energy = atb_phev_energy(
@@ -476,13 +482,14 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             model_projection_years,
         )
         truck_weights = truck_class_weights(
-            list(atb["vehicle_class"].unique()),
+            atb_classes,
             get_mto_gvwr_counts(
                 cfg.data_cache_config, cfg.source_years.mto_vehicle_population
             ),
             get_freight_trucking(cfg.data_cache_config),
             cfg.provinces,
         )
+        heavy_weights = with_bus_weights(truck_weights, bus_weights, cfg.provinces)
         truck_efficiency = truck_efficiencies(
             dummy_efficiency[efficiency_keys],
             load,
@@ -505,8 +512,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                         atb,
                         get_regen_intercity_efficiency(cfg.data_cache_config),
                         cfg.atb_efficiency_trajectory,
+                        bus_weights,
                     ),
-                    bus_phev_consumption(phev_energy),
+                    bus_phev_consumption(phev_energy, bus_weights),
                 ]
             ),
             get_gcam_motorcycle_intensity(cfg.data_cache_config),
@@ -532,7 +540,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         )
         ldv_prices = ldv_atb_prices(atb, cfg.atb_cost_trajectory, ldv_weights)
         mhdv_atb_prices_by_class = mhdv_prices_by_class(
-            atb, cfg.atb_cost_trajectory, truck_weights, cfg.provinces
+            atb, cfg.atb_cost_trajectory, heavy_weights
         )
         # Overwrite the dummy's tables and placeholder notes with the real ones (each
         # card moves its fields here until the dummy is gone)
@@ -555,7 +563,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 vehicle_parameters.input_split,
                 phev_energy,
                 ldv_weights,
-                truck_weights,
+                heavy_weights,
                 omega_shares,
                 [min(model_projection_years.values()), max(model_projection_years.values())],
             ),
@@ -571,7 +579,8 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                     omega_shares,
                     model_projection_years,
                     currency_conversion_factor(
-                        "USD", 2022, cfg.model_currency_year,
+                        *atb_price_basis(atb),
+                        cfg.model_currency_year,
                         *get_exchange_and_inflation_tables(),
                     ),
                     (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,

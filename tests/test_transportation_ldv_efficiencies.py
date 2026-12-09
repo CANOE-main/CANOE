@@ -15,6 +15,7 @@ from canoe.transportation.ldv_efficiencies import (
     rating_ratio,
 )
 from canoe.transportation.technology_catalog import Powertrain, TransportClass
+from tests.atb_frames import atb_frame
 
 ON = CANOEProvince.ONTARIO
 P = Powertrain
@@ -23,9 +24,13 @@ GASOLINE_HHV, DIESEL_HHV = 33.568202923012876, 38.59941622386618
 
 
 def ratings(*rows):
-    """NRCan rows from (year, make, model, class, fuel, L/100 km)."""
+    """NRCan rows from (year, make, model, class, fuel, L/100 km, hybrid in name)."""
     return pd.DataFrame(
-        rows, columns=["year", "make", "model", "vehicle_class", "fuel", "consumption"]
+        rows,
+        columns=[
+            "year", "make", "model", "vehicle_class", "fuel", "consumption",
+            "hybrid_in_name",
+        ],
     )
 
 
@@ -38,10 +43,10 @@ class TestClassifyRatings:
     def test_fuel_sets_the_powertrain_and_heating_value(self):
         out = classify_ratings(
             ratings(
-                (2020, "A", "Gas", "Compact", "X", 10.0),
-                (2020, "A", "Diesel", "Compact", "D", 10.0),
+                (2020, "A", "Gas", "Compact", "gasoline", 10.0, False),
+                (2020, "A", "Diesel", "Compact", "diesel", 10.0, False),
             ),
-            epa((2020, "A", "Gas", "")),
+            epa((2020, "A", "Gas", "conventional")),
         )
         assert out["powertrain"].tolist() == [P.Gasoline, P.Diesel]
         assert out["mj"].tolist() == pytest.approx(
@@ -51,43 +56,42 @@ class TestClassifyRatings:
     def test_hybrid_by_name_or_by_the_epa_listing(self):
         out = classify_ratings(
             ratings(
-                (2020, "A", "Camry HYBRID", "Compact", "X", 5.0),
-                (2020, "B", "Pri-us", "Compact", "Z", 4.0),
+                (2020, "A", "Camry", "Compact", "gasoline", 5.0, True),
+                (2020, "B", "Pri-us", "Compact", "gasoline", 4.0, False),
             ),
-            epa((2020, "b", "PRIUS", "Hybrid")),
+            epa((2020, "b", "PRIUS", "hybrid")),
         )
         assert set(out["powertrain"]) == {P.GasolineHybrid}
 
     def test_model_listed_as_both_conventional_and_hybrid_is_not_a_hybrid(self):
         out = classify_ratings(
-            ratings((2020, "A", "Mix", "Compact", "X", 8.0)),
-            epa((2020, "A", "Mix", "Hybrid"), (2020, "A", "Mix", "")),
+            ratings((2020, "A", "Mix", "Compact", "gasoline", 8.0, False)),
+            epa((2020, "A", "Mix", "hybrid"), (2020, "A", "Mix", "conventional")),
         )
         assert out["powertrain"].tolist() == [P.Gasoline]
 
     def test_gasoline_with_unknown_propulsion_is_left_out(self):
         out = classify_ratings(
             ratings(
-                (2020, "A", "Unknown", "Compact", "X", 8.0),
-                (2021, "A", "Gas", "Compact", "X", 8.0),
+                (2020, "A", "Unknown", "Compact", "gasoline", 8.0, False),
+                (2021, "A", "Gas", "Compact", "gasoline", 8.0, False),
             ),
-            epa((2020, "A", "Gas", "")),
+            epa((2020, "A", "Gas", "conventional")),
         )
         assert out.empty
 
     def test_plug_in_and_electric_listings_do_not_make_a_model_conventional(self):
         out = classify_ratings(
-            ratings((2020, "A", "Plug", "Compact", "X", 8.0)),
-            epa((2020, "A", "Plug", "Plug-in Hybrid")),
+            ratings((2020, "A", "Plug", "Compact", "gasoline", 8.0, False)),
+            epa((2020, "A", "Plug", "plug_in_hybrid")),
         )
         assert out.empty
 
-    def test_ethanol_natural_gas_and_special_purpose_are_left_out(self):
+    def test_ethanol_and_natural_gas_are_left_out(self):
         out = classify_ratings(
             ratings(
-                (2020, "A", "Flex", "Compact", "E", 15.0),
-                (2020, "A", "Gnv", "Compact", "N", 15.0),
-                (2020, "A", "Spec", "Special purpose vehicle", "D", 15.0),
+                (2020, "A", "Flex", "Compact", "ethanol", 15.0, False),
+                (2020, "A", "Gnv", "Compact", "natural_gas", 15.0, False),
             ),
             epa(),
         )
@@ -131,48 +135,28 @@ class TestClassRatings:
         )
         assert out[("Car", P.Gasoline, 2020)] == 5.0
 
-    def test_unsplit_suv_takes_the_weight_of_both_split_classes(self):
+    def test_class_without_a_weight_counts_for_nothing(self):
         out = class_ratings(
             classified(
-                (2005, "m", "A", "Sport utility vehicle", P.Gasoline, 10.0),
-                (2005, "m", "B", "Compact", P.Gasoline, 4.0),
+                (2020, "m", "A", "Compact", P.Gasoline, 5.0),
+                (2020, "m", "B", "Unweighted", P.Gasoline, 50.0),
             ),
-            weights(
-                **{
-                    "Compact": 2.0,
-                    "Sport utility vehicle: Small": 1.0,
-                    "Sport utility vehicle: Standard": 1.0,
-                }
-            ),
+            weights(Compact=1.0),
         )
-        assert out[("Car", P.Gasoline, 2005)] == pytest.approx(7.0)
-
-    def test_unsplit_and_split_suv_together_is_an_error(self):
-        with pytest.raises(ValueError, match="SUV"):
-            class_ratings(
-                classified(
-                    (2005, "m", "A", "Sport utility vehicle", P.Gasoline, 10.0),
-                    (2005, "m", "B", "Sport utility vehicle: Small", P.Gasoline, 4.0),
-                ),
-                weights(**{"Sport utility vehicle: Small": 1.0}),
-            )
+        assert out[("Car", P.Gasoline, 2020)] == 5.0
 
 
 def atb_rows(economies):
-    """ATB light-duty rows from {(class, detail, year): mi/gge}."""
-    return pd.DataFrame(
-        [
-            ("Mid", year, "Light Duty", cls, detail, "Fuel Economy (mi/gge)", mpg)
-            for (cls, detail, year), mpg in economies.items()
-        ],
-        columns=["trajectory", "year", "weight_category", "vehicle_class", "detail", "metric", "value"],
+    """ATB light-duty rows from {(class, powertrain, year): mi/gge}."""
+    return atb_frame(
+        [(cls, p, year, mpg) for (cls, p, year), mpg in economies.items()],
+        segment="light",
     )
 
 
 class TestAtb:
     def test_consumption_is_the_stock_weighted_mean_of_the_size_classes(self):
-        gasoline = "Gasoline ICE Vehicle (spark ignition)"
-        table = atb_rows({("A", gasoline, 2025): 10.0, ("B", gasoline, 2025): 20.0})
+        table = atb_rows({("A", P.Gasoline, 2025): 10.0, ("B", P.Gasoline, 2025): 20.0})
         w = pd.DataFrame(
             [("atb", "Car", "A", 3.0), ("atb", "Car", "B", 1.0)],
             columns=["basis", "ceud_class", "vehicle_class", "fit_active_stock"],
@@ -183,9 +167,29 @@ class TestAtb:
             + 0.25 * atb_energy_per_km(20.0, False, "gasoline")
         )
 
+    def test_plug_in_hybrids_are_left_to_the_plug_in_hybrid_module(self):
+        table = atb_rows(
+            {("A", P.Gasoline, 2025): 10.0, ("A", P.GasolinePlugInHybrid35, 2025): 30.0}
+        )
+        w = pd.DataFrame(
+            [("atb", "Car", "A", 1.0)],
+            columns=["basis", "ceud_class", "vehicle_class", "fit_active_stock"],
+        )
+        assert list(ldv_atb_consumption(table, "Mid", w)) == [("Car", P.Gasoline, 2025)]
+
+    def test_battery_electric_vehicles_use_the_electricity_per_gallon_equivalent(self):
+        table = atb_rows({("A", P.BatteryElectric300, 2025): 100.0})
+        w = pd.DataFrame(
+            [("atb", "Car", "A", 1.0)],
+            columns=["basis", "ceud_class", "vehicle_class", "fit_active_stock"],
+        )
+        out = ldv_atb_consumption(table, "Mid", w)
+        assert out[("Car", P.BatteryElectric300, 2025)] == pytest.approx(
+            atb_energy_per_km(100.0, True, "gasoline")
+        )
+
     def test_size_class_missing_a_powertrain_is_an_error(self):
-        gasoline = "Gasoline ICE Vehicle (spark ignition)"
-        table = atb_rows({("A", gasoline, 2025): 10.0})
+        table = atb_rows({("A", P.Gasoline, 2025): 10.0})
         w = pd.DataFrame(
             [("atb", "Car", "A", 1.0), ("atb", "Car", "B", 1.0)],
             columns=["basis", "ceud_class", "vehicle_class", "fit_active_stock"],
@@ -459,12 +463,12 @@ class TestLdvLoaders:
         monkeypatch.setattr(loaders.pd, "read_parquet", lambda path: raw)
         monkeypatch.setattr(loaders, "cached_dataset_path", lambda cache, name: name)
 
-    def test_nrcan_files_are_stacked_with_clean_names(self, monkeypatch):
+    def test_nrcan_files_are_stacked_in_model_terms(self, monkeypatch):
         raw = pd.DataFrame(
             {
                 "Model year": [2020],
                 "Make": ["A"],
-                "Model": ["B"],
+                "Model": ["B eTorque"],
                 "Vehicle class": ["Compact"],
                 "Fuel type": ["X"],
                 "Combined (L/100 km)": [8.0],
@@ -476,13 +480,14 @@ class TestLdvLoaders:
         assert out.iloc[0].to_dict() == {
             "year": 2020,
             "make": "A",
-            "model": "B",
+            "model": "B eTorque",
             "vehicle_class": "Compact",
-            "fuel": "X",
+            "fuel": "gasoline",
+            "hybrid_in_name": True,
             "consumption": 8.0,
         }
 
-    def test_epa_keeps_gasoline_vehicles_and_blank_propulsion(self, monkeypatch):
+    def test_epa_keeps_gasoline_vehicles_in_model_terms(self, monkeypatch):
         raw = pd.DataFrame(
             {
                 "year": [2020, 2020, 2020],
@@ -495,7 +500,7 @@ class TestLdvLoaders:
         self.patch(monkeypatch, raw)
         out = loaders.get_epa_propulsion(None)  # type: ignore[arg-type]
         assert out["make"].tolist() == ["A", "C"]
-        assert out["propulsion"].tolist() == ["", "Hybrid"]
+        assert out["propulsion"].tolist() == ["conventional", "hybrid"]
 
     def test_missing_ldv_distance_series_is_an_error(self):
         ceud = pd.DataFrame(

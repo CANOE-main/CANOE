@@ -4,6 +4,7 @@ import pytest
 from canoe.common import CANOEProvince
 from canoe.common.projections import DemandProjectionPoint
 from canoe.transportation import loaders
+from canoe.transportation.atb_classes import bus_class_weights
 from canoe.transportation.demand import projection_years
 from canoe.transportation.efficiencies import (
     bus_atb_consumption,
@@ -15,6 +16,7 @@ from canoe.transportation.technology_catalog import (
     TransportClass,
     TransportDemand,
 )
+from tests.atb_frames import atb_frame, class_frame
 
 ON = CANOEProvince.ONTARIO
 RAIL = TransportClass.FreightRail
@@ -194,60 +196,55 @@ TRANSIT = TransportClass.TransitBuses
 MOTO = TransportClass.Motorcycles
 
 
+BUS_CLASSES = {
+    "School 3": (3, "school"),
+    "School 7": (7, "school"),
+    "Transit 8": (8, "transit"),
+}
+
+
+def bus_weights():
+    return bus_class_weights(class_frame(BUS_CLASSES))
+
+
 def atb_rows(trajectory="Mid"):
     """Class 3, 7 school and class 8 transit economies (mi/dge) in 2023 and 2030."""
     economies = {
-        "Class 3 Medium School": {
-            "Diesel ICE Vehicle": 20.0,
-            "Battery Electric Vehicle": 60.0,
-        },
-        "Class 7 Medium School": {
-            "Diesel ICE Vehicle": 10.0,
-            "Battery Electric Vehicle": 30.0,
-        },
-        "Class 8 Transit Heavy": {
-            "Diesel ICE Vehicle": 8.0,
-            "Battery Electric Vehicle": 24.0,
-            "Hydrogen Fuel Cell Electric Vehicle": 12.0,
-        },
+        "School 3": {P.Diesel: 20.0, P.BatteryElectric: 60.0},
+        "School 7": {P.Diesel: 10.0, P.BatteryElectric: 30.0},
+        "Transit 8": {P.Diesel: 8.0, P.BatteryElectric: 24.0, P.FuelCell: 12.0},
     }
-    return pd.DataFrame(
+    return atb_frame(
         [
-            (
-                trajectory,
-                year,
-                vehicle_class,
-                detail,
-                "Fuel Economy (mi/dge)",
-                value * scale,
-            )
-            for vehicle_class, details in economies.items()
-            for detail, value in details.items()
+            (vehicle_class, powertrain, year, value * scale)
+            for vehicle_class, powertrains in economies.items()
+            for powertrain, value in powertrains.items()
             for year, scale in ((2023, 1.0), (2030, 2.0))
         ],
-        columns=["trajectory", "year", "vehicle_class", "detail", "metric", "value"],
+        trajectory=trajectory,
+        classes=BUS_CLASSES,
     )
 
 
 def regen_rows():
     return pd.DataFrame(
         [
-            (technology, year, mpge)
-            for technology, values in {
-                "icev-dsl": (8.0, 10.0),
-                "bev": (16.0, 40.0),
-                "hfcv": (10.0, 10.0),
+            (powertrain, year, mpge)
+            for powertrain, values in {
+                P.Diesel: (8.0, 10.0),
+                P.BatteryElectric: (16.0, 40.0),
+                P.FuelCell: (10.0, 10.0),
             }.items()
             for year, mpge in zip((2020, 2030), values)
         ],
-        columns=["technology", "year", "value"],
+        columns=["powertrain", "year", "value"],
     )
 
 
 class TestBusConsumption:
     def test_school_buses_average_both_atb_classes(self):
 
-        frame = bus_atb_consumption(atb_rows(), regen_rows(), "Mid")
+        frame = bus_atb_consumption(atb_rows(), regen_rows(), "Mid", bus_weights())
         school = frame.loc[
             (frame["transport_class"] == TransportClass.SchoolBuses)
             & (frame["year"] == 2023)
@@ -267,7 +264,7 @@ class TestBusConsumption:
 
     def test_intercity_buses_take_the_transit_diesel_times_regen_ratio(self):
 
-        frame = bus_atb_consumption(atb_rows(), regen_rows(), "Mid")
+        frame = bus_atb_consumption(atb_rows(), regen_rows(), "Mid", bus_weights())
         intercity = frame.loc[
             (frame["transport_class"] == TransportClass.IntercityBuses)
         ]
@@ -293,7 +290,7 @@ class TestBusConsumption:
 
     def test_missing_trajectory_gives_nothing(self):
 
-        frame = bus_atb_consumption(atb_rows(), regen_rows(), "Advanced")
+        frame = bus_atb_consumption(atb_rows(), regen_rows(), "Advanced", bus_weights())
         assert frame.loc[frame["transport_class"] == TransportClass.SchoolBuses].empty
 
 
@@ -325,7 +322,12 @@ def road_frames(intensity_2023=2.0, intensity_2022=4.0):
     )
     gcam = pd.DataFrame(
         {
-            "technology": ["Liquids", "Liquids", "BEV", "BEV"],
+            "powertrain": [
+                Powertrain.Gasoline,
+                Powertrain.Gasoline,
+                Powertrain.BatteryElectric,
+                Powertrain.BatteryElectric,
+            ],
             "year": [2020, 2030, 2020, 2030],
             "value": [2.0, 1.5, 1.0, 0.5],
         }

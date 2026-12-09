@@ -15,6 +15,7 @@ from canoe.transportation.efficiencies import (
     truck_year,
 )
 from canoe.transportation.technology_catalog import Powertrain, TransportClass
+from tests.atb_frames import atb_frame, class_frame
 
 ON, QC = CANOEProvince.ONTARIO, CANOEProvince.QUEBEC
 P = Powertrain
@@ -22,23 +23,28 @@ MEDIUM, HEAVY = TransportClass.MediumTrucks, TransportClass.HeavyTrucks
 DIESEL_HHV, GASOLINE_HHV = 38.59941622386618, 33.568202923012876
 
 
-def atb(economies: dict[tuple[str, str, int], float], trajectory="Mid"):
-    """ATB rows from {(class, detail, year): mi/dge}."""
-    return pd.DataFrame(
-        [
-            (trajectory, year, "Medium/Heavy Duty", cls, "", detail, "Fuel Economy (mi/dge)", mpg)
-            for (cls, detail, year), mpg in economies.items()
-        ],
-        columns=[
-            "trajectory",
-            "year",
-            "weight_category",
-            "vehicle_class",
-            "powertrain",
-            "detail",
-            "metric",
-            "value",
-        ],
+CLASSES = {
+    "Van 2": (2, "other"),
+    "Van 3": (3, "other"),
+    "Pickup 3": (3, "other"),
+    "School 3": (3, "school"),
+    "Refuse 3": (3, "refuse"),
+    "School 4": (4, "school"),
+    "Medium 3": (3, "other"),
+    "Heavy A": (8, "regional_haul"),
+    "Heavy B": (8, "regional_haul"),
+    "Heavy C": (8, "regional_haul"),
+    "Sleeper": (8, "long_haul"),
+    "Vocational": (8, "other"),
+}
+
+
+def atb(economies: dict[tuple[str, Powertrain, int], float], trajectory="Mid"):
+    """ATB rows from {(class, powertrain, year): mi/dge}."""
+    return atb_frame(
+        [(cls, p, year, mpg) for (cls, p, year), mpg in economies.items()],
+        trajectory=trajectory,
+        classes=CLASSES,
     )
 
 
@@ -46,28 +52,30 @@ class TestTruckWeights:
     def test_gvwr_share_is_split_between_the_freight_vocations_of_the_class(self):
         weights = medium_truck_weights(
             pd.Series({2: 2.0, 3: 2.0}),
-            [
-                "Class 2 Medium Van",
-                "Class 3 Medium Van",
-                "Class 3 Medium Pickup",
-                "Class 3 Medium School",
-                "Class 3 Medium Refuse",
-            ],
+            class_frame({k: CLASSES[k] for k in ("Van 2", "Van 3", "Pickup 3", "School 3", "Refuse 3")}),
         )
-        assert weights == {
-            "Class 2 Medium Van": 0.5,
-            "Class 3 Medium Pickup": 0.25,
-            "Class 3 Medium Van": 0.25,
-        }
+        assert weights == {"Van 2": 0.5, "Pickup 3": 0.25, "Van 3": 0.25}
 
     def test_gvwr_class_without_a_freight_vocation_is_an_error(self):
         with pytest.raises(ValueError, match="class 4"):
-            medium_truck_weights(pd.Series({4: 1.0}), ["Class 4 Medium School"])
+            medium_truck_weights(pd.Series({4: 1.0}), class_frame({"School 4": (4, "school")}))
 
-    def test_heavy_weights_sum_to_one(self):
-        weights = heavy_truck_weights({"regional": 0.3, "long_haul": 0.7})
+    def test_heavy_weights_split_the_regional_share_between_the_day_cabs(self):
+        weights = heavy_truck_weights({"regional": 0.3, "long_haul": 0.7}, class_frame(CLASSES))
         assert sum(weights.values()) == pytest.approx(1.0)
-        assert weights["Class 8 Longhaul Sleeper"] == 0.7
+        assert weights == {
+            "Heavy A": pytest.approx(0.1),
+            "Heavy B": pytest.approx(0.1),
+            "Heavy C": pytest.approx(0.1),
+            "Sleeper": 0.7,
+        }
+
+    def test_heavy_weights_need_both_hauls(self):
+        with pytest.raises(ValueError, match="long_haul"):
+            heavy_truck_weights(
+                {"regional": 1.0, "long_haul": 0.0},
+                class_frame({"Heavy A": (8, "regional_haul")}),
+            )
 
 
 def shipments(*rows):
@@ -129,46 +137,44 @@ class TestHaulShares:
 
 class TestTruckAtbConsumption:
     def test_classes_are_weighted_by_energy_not_by_fuel_economy(self):
-        table = atb(
-            {
-                ("Class 4 A", "Diesel ICE Vehicle", 2025): 10.0,
-                ("Class 4 B", "Diesel ICE Vehicle", 2025): 20.0,
-            }
-        )
-        consumption = truck_atb_consumption(table, "Mid", {"Class 4 A": 0.25, "Class 4 B": 0.75})
+        table = atb({("Van 2", P.Diesel, 2025): 10.0, ("Van 3", P.Diesel, 2025): 20.0})
+        consumption = truck_atb_consumption(table, "Mid", {"Van 2": 0.25, "Van 3": 0.75})
         expected = 0.25 * atb_energy_per_km(10.0, False) + 0.75 * atb_energy_per_km(20.0, False)
         assert consumption[(P.Diesel, 2025)] == pytest.approx(expected)
 
     def test_gasoline_takes_diesels_consumption_and_battery_electric_its_own_energy(self):
         table = atb(
-            {
-                ("Class 4 A", "Diesel ICE Vehicle", 2025): 10.0,
-                ("Class 4 A", "Battery Electric Vehicle", 2025): 40.0,
-            }
+            {("Van 2", P.Diesel, 2025): 10.0, ("Van 2", P.BatteryElectric, 2025): 40.0}
         )
-        consumption = truck_atb_consumption(table, "Mid", {"Class 4 A": 1.0})
+        consumption = truck_atb_consumption(table, "Mid", {"Van 2": 1.0})
         assert consumption[(P.Gasoline, 2025)] == consumption[(P.Diesel, 2025)]
         assert consumption[(P.BatteryElectric, 2025)] == pytest.approx(
             atb_energy_per_km(40.0, True)
         )
 
+    def test_plug_in_hybrids_are_left_to_the_plug_in_hybrid_module(self):
+        table = atb({("Van 2", P.Diesel, 2025): 10.0, ("Van 2", P.DieselPlugInHybrid, 2025): 30.0})
+        assert (P.DieselPlugInHybrid, 2025) not in truck_atb_consumption(
+            table, "Mid", {"Van 2": 1.0}
+        )
+
     def test_class_missing_a_powertrain_is_an_error(self):
-        table = atb({("Class 4 A", "Diesel ICE Vehicle", 2025): 10.0})
+        table = atb({("Van 2", P.Diesel, 2025): 10.0})
         with pytest.raises(ValueError, match="lacks"):
-            truck_atb_consumption(table, "Mid", {"Class 4 A": 0.5, "Class 4 B": 0.5})
+            truck_atb_consumption(table, "Mid", {"Van 2": 0.5, "Van 3": 0.5})
 
     def test_other_trajectories_are_ignored(self):
-        table = atb({("Class 4 A", "Diesel ICE Vehicle", 2025): 10.0}, trajectory="Advanced")
-        assert truck_atb_consumption(table, "Mid", {"Class 4 A": 1.0}) == {}
+        table = atb({("Van 2", P.Diesel, 2025): 10.0}, trajectory="Advanced")
+        assert truck_atb_consumption(table, "Mid", {"Van 2": 1.0}) == {}
 
     def test_by_province_weights_heavy_trucks_by_haul_and_medium_ones_by_gvwr(self):
         table = atb(
             {
-                ("Class 3 A", "Diesel ICE Vehicle", 2025): 10.0,
-                ("Class 8 Beverage DayCab", "Diesel ICE Vehicle", 2025): 10.0,
-                ("Class 8 Drayage DayCab", "Diesel ICE Vehicle", 2025): 10.0,
-                ("Class 8 Regional DayCab", "Diesel ICE Vehicle", 2025): 10.0,
-                ("Class 8 Longhaul Sleeper", "Diesel ICE Vehicle", 2025): 5.0,
+                ("Medium 3", P.Diesel, 2025): 10.0,
+                ("Heavy A", P.Diesel, 2025): 10.0,
+                ("Heavy B", P.Diesel, 2025): 10.0,
+                ("Heavy C", P.Diesel, 2025): 10.0,
+                ("Sleeper", P.Diesel, 2025): 5.0,
             }
         )
         freight = shipments(
@@ -176,10 +182,13 @@ class TestTruckAtbConsumption:
             (ON, ON, 10, 100_000, 10_000, 1.0),
         )
         weights = truck_class_weights(
-            list(table["vehicle_class"].unique()), pd.Series({3: 1.0}), freight, [ON]
+            class_frame({k: CLASSES[k] for k in ("Medium 3", "Heavy A", "Heavy B", "Heavy C", "Sleeper")}),
+            pd.Series({3: 1.0}),
+            freight,
+            [ON],
         )
         empty = pd.DataFrame(
-            columns=["year", "weight_category", "vehicle_class", "range_mi", "uf",
+            columns=["year", "segment", "vehicle_class", "powertrain", "uf",
                      "fuel_mj", "electricity_mj"]
         )
         result = truck_consumption_by_province(table, "Mid", weights, empty)
@@ -191,19 +200,19 @@ class TestTruckAtbConsumption:
         )
 
     def test_plug_in_hybrid_takes_the_weighted_total_energy_of_its_classes(self):
-        table = atb({("Class 3 A", "Diesel ICE Vehicle", 2025): 10.0})
+        table = atb({("Medium 3", P.Diesel, 2025): 10.0})
         energy = pd.DataFrame(
             {
                 "year": [2025],
-                "weight_category": ["Medium Duty"],
-                "vehicle_class": ["Class 3 A"],
-                "range_mi": [0.0],
+                "segment": ["medium_heavy"],
+                "vehicle_class": ["Medium 3"],
+                "powertrain": [P.DieselPlugInHybrid],
                 "uf": [0.5],
                 "fuel_mj": [3.0],
                 "electricity_mj": [1.0],
             }
         )
-        weights = {(ON, MEDIUM): {"Class 3 A": 1.0}}
+        weights = {(ON, MEDIUM): {"Medium 3": 1.0}}
         result = truck_consumption_by_province(table, "Mid", weights, energy)
         assert result[(ON, MEDIUM)][(P.DieselPlugInHybrid, 2025)] == pytest.approx(4.0)
 

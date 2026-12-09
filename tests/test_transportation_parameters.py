@@ -18,8 +18,8 @@ from canoe.transportation.demand import (
 )
 from canoe.transportation.infrastructure import (
     charger_capacity_factors,
-    charging_seasonal_floors,
     charging_capacity_factors,
+    charging_seasonal_floors,
 )
 from canoe.transportation.lifetimes import bus_lifetimes, vehicle_lifetimes
 from canoe.transportation.loaders import (
@@ -678,7 +678,7 @@ class TestFixedLifetimeStock:
                 "region": ON,
                 "transport_class": TransportClass.TransitBuses,
                 "year": 2023,
-                "fuel": ["Diesel Fuel Oil", "Biodiesel Fuel", "Electricity", "Propane"],
+                "fuel": ["diesel", "biodiesel", "electricity", "propane"],
                 "value": [8.0, 1.0, 1.0, 5.0],
             }
         )

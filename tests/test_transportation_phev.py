@@ -13,7 +13,6 @@ from canoe.transportation.phev import (
     heavy_phev_atb,
     ldv_phev_atb,
     ldv_utility_factors,
-    parse_charge_depleting,
 )
 from canoe.transportation.phev_splits import phev_input_splits
 from canoe.transportation.technology_catalog import Powertrain as P
@@ -22,40 +21,51 @@ from canoe.transportation.technology_catalog import TransportClass
 ON = CANOEProvince.ONTARIO
 
 
+LIGHT, HEAVY = "light", "medium_heavy"
+PHEV35, PHEV50, DSL_PHEV = (
+    P.GasolinePlugInHybrid35,
+    P.GasolinePlugInHybrid50,
+    P.DieselPlugInHybrid,
+)
+
+
 def energy(rows):
-    """Plug-in hybrid energy frame from (category, class, range, year, fuel, electricity)."""
+    """Plug-in hybrid energy frame from (segment, class, powertrain, year, fuel,
+    electricity)."""
     return pd.DataFrame(
         rows,
-        columns=["weight_category", "vehicle_class", "range_mi", "year", "fuel_mj", "electricity_mj"],
+        columns=["segment", "vehicle_class", "powertrain", "year", "fuel_mj", "electricity_mj"],
     ).assign(uf=0.5)
 
 
 class TestAtbEnergy:
     def inputs(self):
         columns = [
-            "trajectory", "year", "weight_category", "vehicle_class", "detail", "range_mi",
-            "cs", "cd", "arb_share", "epa55_share", "epa65_share", "arb_cs", "epa55_cs",
-            "epa65_cs", "arb_cd", "epa55_cd", "epa65_cd",
+            "trajectory", "year", "segment", "vehicle_class", "powertrain",
+            "gallon_equivalent", "range_mi", "cs", "cd", "arb_share", "epa55_share",
+            "epa65_share", "arb_cs", "epa55_cs", "epa65_cs", "arb_cd", "epa55_cd",
+            "epa65_cd",
         ]
         nan = float("nan")
         return pd.DataFrame(
             [
-                ("Mid", 2025, "Light Duty", "Compact", "Extended Range", 35.0, 30.0, 300.0,
+                ("Mid", 2025, LIGHT, "Compact", PHEV35, "gasoline", 35.0, 30.0, 300.0,
                  nan, nan, nan, nan, nan, nan, nan, nan, nan),
-                ("Mid", 2025, "Heavy Duty", "Class 8", "Diesel Series Plug-in Hybrid Electric Vehicle",
-                 0.0, nan, nan, 0.5, 0.5, 0.0, 4.0, 8.0, 8.0, 1000.0, 2000.0, 0.0),
-                ("Low", 2025, "Light Duty", "Compact", "Extended Range", 35.0, 1.0, 1.0,
+                ("Mid", 2025, HEAVY, "Class 8", DSL_PHEV, "diesel", 0.0, nan, nan,
+                 0.5, 0.5, 0.0, 4.0, 8.0, 8.0, 1000.0, 2000.0, 0.0),
+                ("Low", 2025, LIGHT, "Compact", PHEV35, "gasoline", 35.0, 1.0, 1.0,
                  nan, nan, nan, nan, nan, nan, nan, nan, nan),
             ],
             columns=columns,
         )
 
-    UF_LDV = pd.DataFrame({"range(mi)": [20.0, 50.0], "phev_uf": [0.4, 0.7]})
-    UF_MDHD = pd.DataFrame({"vehicle_class": ["Class 8"], "phev_uf": [0.8]})
+    UF_LDV = pd.DataFrame({"range_mi": [20.0, 50.0], "uf": [0.4, 0.7]})
+    UF_MDHD = pd.DataFrame({"vehicle_class": ["Class 8"], "uf": [0.8]})
 
     def test_light_duty_is_the_utility_weighted_fuel_and_electricity(self):
         out = atb_phev_energy(self.inputs(), self.UF_LDV, self.UF_MDHD, "Mid")
-        light = out.loc[out["weight_category"] == "Light Duty"].iloc[0]
+        light = out.loc[out["segment"] == LIGHT].iloc[0]
+        assert light["powertrain"] == PHEV35
         uf = 0.4 + 0.3 * 15 / 30  # interpolated at 35 miles
         assert light["uf"] == pytest.approx(uf)
         assert light["fuel_mj"] == pytest.approx(
@@ -65,7 +75,7 @@ class TestAtbEnergy:
 
     def test_heavy_duty_combines_the_driving_cycles(self):
         out = atb_phev_energy(self.inputs(), self.UF_LDV, self.UF_MDHD, "Mid")
-        heavy = out.loc[out["weight_category"] == "Heavy Duty"].iloc[0]
+        heavy = out.loc[out["segment"] == HEAVY].iloc[0]
         economy = 1 / (0.5 / 4.0 + 0.5 / 8.0)
         assert heavy["fuel_mj"] == pytest.approx(0.2 / economy * HHV["diesel"] * GALLON / MILE)
         assert heavy["electricity_mj"] == pytest.approx(0.8 * 1500 * 0.0036 / MILE)
@@ -81,8 +91,8 @@ class TestAtbEnergy:
             )
 
     def test_utility_factor_of_each_range(self):
-        rows = energy([("Light Duty", "A", 35.0, 2025, 1.0, 1.0), ("Light Duty", "A", 50.0, 2025, 1.0, 1.0)])
-        rows.loc[rows["range_mi"] == 50.0, "uf"] = 0.7
+        rows = energy([(LIGHT, "A", PHEV35, 2025, 1.0, 1.0), (LIGHT, "A", PHEV50, 2025, 1.0, 1.0)])
+        rows.loc[rows["powertrain"] == PHEV50, "uf"] = 0.7
         assert ldv_utility_factors(rows) == {
             P.GasolinePlugInHybrid35: 0.5,
             P.GasolinePlugInHybrid50: 0.7,
@@ -93,8 +103,8 @@ class TestAggregation:
     def test_light_duty_is_weighted_by_the_class_stock(self):
         rows = energy(
             [
-                ("Light Duty", "A", 35.0, 2025, 1.0, 1.0),
-                ("Light Duty", "B", 35.0, 2025, 3.0, 1.0),
+                (LIGHT, "A", PHEV35, 2025, 1.0, 1.0),
+                (LIGHT, "B", PHEV35, 2025, 3.0, 1.0),
             ]
         )
         weights = pd.DataFrame(
@@ -110,7 +120,7 @@ class TestAggregation:
         assert electric == pytest.approx(1.0)
 
     def test_light_duty_class_missing_a_range_is_an_error(self):
-        rows = energy([("Light Duty", "A", 35.0, 2025, 1.0, 1.0)])
+        rows = energy([(LIGHT, "A", PHEV35, 2025, 1.0, 1.0)])
         weights = pd.DataFrame(
             {
                 "basis": ["atb"] * 2,
@@ -125,27 +135,31 @@ class TestAggregation:
     def test_heavy_duty_is_the_weighted_mean_by_year(self):
         rows = energy(
             [
-                ("Heavy Duty", "A", 0.0, 2025, 1.0, 1.0),
-                ("Heavy Duty", "B", 0.0, 2025, 5.0, 1.0),
+                (HEAVY, "A", DSL_PHEV, 2025, 1.0, 1.0),
+                (HEAVY, "B", DSL_PHEV, 2025, 5.0, 1.0),
             ]
         )
         total, electric = heavy_phev_atb(rows, {"A": 0.5, "B": 0.5})[2025]
         assert (total, electric) == (pytest.approx(4.0), pytest.approx(1.0))
 
     def test_heavy_duty_year_missing_a_class_is_an_error(self):
-        rows = energy([("Heavy Duty", "A", 0.0, 2025, 1.0, 1.0)])
+        rows = energy([(HEAVY, "A", DSL_PHEV, 2025, 1.0, 1.0)])
         with pytest.raises(ValueError, match="lacks"):
             heavy_phev_atb(rows, {"A": 0.5, "B": 0.5})
 
-    def test_bus_consumption_has_the_school_and_transit_classes(self):
+    def test_bus_consumption_is_the_weighted_mean_of_each_bus_class(self):
         rows = energy(
             [
-                ("Medium Duty", "Class 3 Medium School", 0.0, 2025, 1.0, 1.0),
-                ("Medium Duty", "Class 7 Medium School", 0.0, 2025, 3.0, 1.0),
-                ("Heavy Duty", "Class 8 Transit Heavy", 0.0, 2025, 5.0, 1.0),
+                (HEAVY, "S1", DSL_PHEV, 2025, 1.0, 1.0),
+                (HEAVY, "S2", DSL_PHEV, 2025, 3.0, 1.0),
+                (HEAVY, "T", DSL_PHEV, 2025, 5.0, 1.0),
             ]
         )
-        out = bus_phev_consumption(rows).set_index("transport_class")["consumption"]
+        weights = {
+            TransportClass.SchoolBuses: {"S1": 0.5, "S2": 0.5},
+            TransportClass.TransitBuses: {"T": 1.0},
+        }
+        out = bus_phev_consumption(rows, weights).set_index("transport_class")["consumption"]
         assert out[TransportClass.SchoolBuses] == pytest.approx(3.0)
         assert out[TransportClass.TransitBuses] == pytest.approx(6.0)
 
@@ -158,21 +172,11 @@ class TestAggregation:
 
 
 class TestNrcanRatings:
-    def test_charge_depleting_text_with_and_without_fuel(self):
-        out = parse_charge_depleting(
-            pd.Series(["2.5 (22.3 kWh/100 km)", "4.3 ([22.3 kWh + 1.2 L]/100 km)"])
-        )
-        assert out["kwh"].tolist() == [22.3, 22.3]
-        assert out["litres"].tolist() == [0.0, 1.2]
-
-    def test_unknown_text_is_an_error(self):
-        with pytest.raises(ValueError, match="Unsupported"):
-            parse_charge_depleting(pd.Series(["n/a"]))
-
     def ratings(self, **overrides):
         row = {
             "year": 2022, "make": "A", "model": "B", "vehicle_class": "Compact",
-            "range": 40.0, "fuel": "X", "cs": 5.0, "cd": "2.5 (20.0 kWh/100 km)",
+            "range": 40.0, "fuel": "gasoline", "cs": 5.0, "cd_kwh": 20.0,
+            "cd_litres": 0.0,
         }
         return pd.DataFrame([{**row, **overrides}])
 
@@ -191,12 +195,14 @@ class TestNrcanRatings:
         assert out["powertrain"].tolist() == [P.GasolinePlugInHybrid50]
 
     def test_fuel_in_the_charge_depleting_mode_is_counted(self):
-        out = classify_phev_ratings(
-            self.ratings(cd="4.3 ([20.0 kWh + 2.0 L]/100 km)"), self.UF
-        )
+        out = classify_phev_ratings(self.ratings(cd_litres=2.0), self.UF)
         assert out["mj"].iloc[0] == pytest.approx(
             (0.5 * 20.0 * 3.6 + (0.5 * 2.0 + 0.5 * 5.0) * HHV["gasoline"]) / 100
         )
+
+    def test_fuel_other_than_gasoline_is_an_error(self):
+        with pytest.raises(ValueError, match="other than gasoline"):
+            classify_phev_ratings(self.ratings(fuel="diesel"), self.UF)
 
     def test_range_without_a_utility_factor_is_an_error(self):
         with pytest.raises(ValueError, match="utility factor"):
@@ -206,16 +212,20 @@ class TestNrcanRatings:
 class TestInputSplits:
     ENERGY = energy(
         [
-            ("Light Duty", "A", 35.0, 2030, 3.0, 1.0),
-            ("Light Duty", "A", 35.0, 2050, 1.0, 1.0),
-            ("Light Duty", "A", 50.0, 2030, 1.0, 3.0),
-            ("Light Duty", "A", 50.0, 2050, 1.0, 3.0),
-            ("Heavy Duty", "H", 0.0, 2030, 1.0, 1.0),
-            ("Heavy Duty", "H", 0.0, 2050, 1.0, 1.0),
-            ("Medium Duty", "Class 8 Transit Heavy", 0.0, 2030, 3.0, 1.0),
-            ("Medium Duty", "Class 8 Transit Heavy", 0.0, 2050, 3.0, 1.0),
+            (LIGHT, "A", PHEV35, 2030, 3.0, 1.0),
+            (LIGHT, "A", PHEV35, 2050, 1.0, 1.0),
+            (LIGHT, "A", PHEV50, 2030, 1.0, 3.0),
+            (LIGHT, "A", PHEV50, 2050, 1.0, 3.0),
+            (HEAVY, "H", DSL_PHEV, 2030, 1.0, 1.0),
+            (HEAVY, "H", DSL_PHEV, 2050, 1.0, 1.0),
+            (HEAVY, "T", DSL_PHEV, 2030, 3.0, 1.0),
+            (HEAVY, "T", DSL_PHEV, 2050, 3.0, 1.0),
         ]
     )
+    HEAVY_WEIGHTS = {
+        (ON, TransportClass.HeavyTrucks): {"H": 1.0},
+        (ON, TransportClass.TransitBuses): {"T": 1.0},
+    }
     WEIGHTS = pd.DataFrame(
         {"basis": ["atb"], "ceud_class": ["Car"], "vehicle_class": ["A"], "fit_active_stock": [1.0]}
     )
@@ -233,8 +243,7 @@ class TestInputSplits:
 
     def run(self, splits):
         return phev_input_splits(
-            splits, self.ENERGY, self.WEIGHTS,
-            {(ON, TransportClass.HeavyTrucks): {"H": 1.0}}, self.SHARES, [2030, 2050],
+            splits, self.ENERGY, self.WEIGHTS, self.HEAVY_WEIGHTS, self.SHARES, [2030, 2050]
         )
 
     def share(self, out, powertrain, fuel):

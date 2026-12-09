@@ -2,6 +2,7 @@ import pandas as pd
 import pytest
 
 from canoe.common import CANOEProvince
+from canoe.transportation.loaders import atb_price_basis
 from canoe.transportation.purchase_costs import (
     investment_cost_notes,
     ldv_atb_prices,
@@ -12,24 +13,26 @@ from canoe.transportation.purchase_costs import (
 )
 from canoe.transportation.technology_catalog import Powertrain as P
 from canoe.transportation.technology_catalog import TransportClass
+from tests.atb_frames import atb_frame
 
 ON = CANOEProvince.ONTARIO
 PRICE = "Modeled Vehicle Price (2022$)"
-GASOLINE = "Gasoline ICE Vehicle (spark ignition)"
-DIESEL = "Diesel ICE Vehicle"
+CLASSES = {
+    "Heavy A": (8, "regional_haul"),
+    "Heavy B": (8, "regional_haul"),
+    "Medium 3": (3, "other"),
+    "Medium 4": (4, "other"),
+}
 
 
-def atb(rows, category="Medium/Heavy Duty", trajectory="Mid"):
-    """ATB frame from {(class, detail, year): price}."""
-    return pd.DataFrame(
-        [
-            (trajectory, year, category, vehicle_class, "", detail, PRICE, value)
-            for (vehicle_class, detail, year), value in rows.items()
-        ],
-        columns=[
-            "trajectory", "year", "weight_category", "vehicle_class", "powertrain",
-            "detail", "metric", "value",
-        ],
+def atb(rows, segment="medium_heavy", trajectory="Mid"):
+    """ATB price frame from {(class, powertrain, year): price}."""
+    return atb_frame(
+        [(c, p, year, value) for (c, p, year), value in rows.items()],
+        metric="price",
+        segment=segment,
+        trajectory=trajectory,
+        classes=CLASSES,
     )
 
 
@@ -47,65 +50,74 @@ def ldv_weights(**stocks):
 class TestAtbPrices:
     def test_light_duty_is_the_stock_weighted_mean_of_the_size_classes(self):
         table = atb(
-            {("Compact", GASOLINE, 2025): 10.0, ("Pickup", GASOLINE, 2025): 30.0},
-            category="Light Duty",
+            {("Compact", P.Gasoline, 2025): 10.0, ("Pickup", P.Gasoline, 2025): 30.0},
+            segment="light",
         )
         prices = ldv_atb_prices(table, "Mid", ldv_weights(Compact=3.0, Pickup=1.0))
         assert prices[("Car", P.Gasoline, 2025)] == pytest.approx(15.0)
 
     def test_plug_in_hybrid_ranges_have_their_own_prices(self):
-        detail = "Gasoline Extended Range Plug-in Hybrid Electric Vehicle ({}-mile electric range)"
         table = atb(
-            {("Compact", detail.format(35), 2025): 12.0, ("Compact", detail.format(50), 2025): 14.0},
-            category="Light Duty",
+            {
+                ("Compact", P.GasolinePlugInHybrid35, 2025): 12.0,
+                ("Compact", P.GasolinePlugInHybrid50, 2025): 14.0,
+            },
+            segment="light",
         )
         prices = ldv_atb_prices(table, "Mid", ldv_weights(Compact=1.0))
         assert prices[("Car", P.GasolinePlugInHybrid35, 2025)] == 12.0
         assert prices[("Car", P.GasolinePlugInHybrid50, 2025)] == 14.0
 
     def test_light_duty_class_missing_a_powertrain_is_an_error(self):
-        table = atb({("Compact", GASOLINE, 2025): 10.0}, category="Light Duty")
+        table = atb({("Compact", P.Gasoline, 2025): 10.0}, segment="light")
         with pytest.raises(ValueError, match="lacks"):
             ldv_atb_prices(table, "Mid", ldv_weights(Compact=1.0, Pickup=1.0))
 
     def test_other_trajectories_are_ignored(self):
-        table = atb({("Compact", GASOLINE, 2025): 10.0}, "Light Duty", "Advanced")
+        table = atb({("Compact", P.Gasoline, 2025): 10.0}, "light", "Advanced")
         assert ldv_atb_prices(table, "Mid", ldv_weights(Compact=1.0)) == {}
 
+    def test_fuel_economy_rows_are_not_prices(self):
+        economy = atb_frame([("Compact", P.Gasoline, 2025, 30.0)], segment="light")
+        assert ldv_atb_prices(economy, "Mid", ldv_weights(Compact=1.0)) == {}
+
     def test_heavy_duty_gasoline_and_gas_take_the_diesel_price(self):
-        table = atb({("Class 8 A", DIESEL, 2025): 100.0})
-        prices = mhdv_atb_prices(table, "Mid", {"Class 8 A": 1.0})
+        table = atb({("Heavy A", P.Diesel, 2025): 100.0})
+        prices = mhdv_atb_prices(table, "Mid", {"Heavy A": 1.0})
         for powertrain in (P.Diesel, P.Gasoline, P.CompressedNaturalGas):
             assert prices[(powertrain, 2025)] == 100.0
 
     def test_heavy_duty_plug_in_hybrid_has_its_own_price(self):
-        table = atb({("Class 8 A", "Diesel Series Plug-in Hybrid Electric Vehicle", 2025): 150.0})
-        assert mhdv_atb_prices(table, "Mid", {"Class 8 A": 1.0})[(P.DieselPlugInHybrid, 2025)] == 150.0
+        table = atb({("Heavy A", P.DieselPlugInHybrid, 2025): 150.0})
+        assert mhdv_atb_prices(table, "Mid", {"Heavy A": 1.0})[(P.DieselPlugInHybrid, 2025)] == 150.0
 
     def test_heavy_duty_is_the_weighted_mean_and_missing_classes_are_an_error(self):
-        table = atb({("Class 3 A", DIESEL, 2025): 40.0, ("Class 4 A", DIESEL, 2025): 80.0})
-        weights = {"Class 3 A": 0.25, "Class 4 A": 0.75}
+        table = atb({("Medium 3", P.Diesel, 2025): 40.0, ("Medium 4", P.Diesel, 2025): 80.0})
+        weights = {"Medium 3": 0.25, "Medium 4": 0.75}
         assert mhdv_atb_prices(table, "Mid", weights)[(P.Diesel, 2025)] == pytest.approx(70.0)
         with pytest.raises(ValueError, match="lacks"):
             mhdv_atb_prices(table.iloc[:1], "Mid", weights)
 
-    def test_buses_are_the_same_in_every_province(self):
-        table = atb(
-            {
-                ("Class 3 Medium School", DIESEL, 2025): 40.0,
-                ("Class 7 Medium School", DIESEL, 2025): 60.0,
-                ("Class 8 Transit Heavy", DIESEL, 2025): 200.0,
-            }
-        )
-        by_class = mhdv_prices_by_class(table, "Mid", {}, [ON, CANOEProvince.QUEBEC])
-        assert by_class[(ON, TransportClass.SchoolBuses)][(P.Diesel, 2025)] == 50.0
-        assert by_class[(CANOEProvince.QUEBEC, TransportClass.TransitBuses)][(P.Diesel, 2025)] == 200.0
-
-    def test_trucks_follow_their_weights(self):
-        table = atb({("Class 8 A", DIESEL, 2025): 100.0, ("Class 8 B", DIESEL, 2025): 200.0})
-        weights = {(ON, TransportClass.HeavyTrucks): {"Class 8 A": 0.5, "Class 8 B": 0.5}}
-        by_class = mhdv_prices_by_class(table, "Mid", weights, [ON])
+    def test_every_truck_and_bus_class_has_its_own_prices(self):
+        table = atb({("Heavy A", P.Diesel, 2025): 100.0, ("Heavy B", P.Diesel, 2025): 200.0})
+        weights = {
+            (ON, TransportClass.HeavyTrucks): {"Heavy A": 0.5, "Heavy B": 0.5},
+            (ON, TransportClass.TransitBuses): {"Heavy B": 1.0},
+        }
+        by_class = mhdv_prices_by_class(table, "Mid", weights)
         assert by_class[(ON, TransportClass.HeavyTrucks)][(P.Diesel, 2025)] == 150.0
+        assert by_class[(ON, TransportClass.TransitBuses)][(P.Diesel, 2025)] == 200.0
+
+
+class TestPriceBasis:
+    def test_currency_and_year_of_the_prices(self):
+        table = atb({("Heavy A", P.Diesel, 2025): 100.0})
+        assert atb_price_basis(table) == ("USD", 2022)
+
+    def test_atb_without_prices_is_an_error(self):
+        economy = atb_frame([("Heavy A", P.Diesel, 2025, 8.0)])
+        with pytest.raises(ValueError, match="0 currency bases"):
+            atb_price_basis(economy)
 
 
 class TestPriceAt:

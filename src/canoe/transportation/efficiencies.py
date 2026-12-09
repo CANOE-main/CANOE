@@ -316,13 +316,16 @@ def atb_energy_per_km(
 
 
 def bus_atb_consumption(
-    atb: pd.DataFrame, regen: pd.DataFrame, trajectory: str
+    atb: pd.DataFrame,
+    regen: pd.DataFrame,
+    trajectory: str,
+    bus_weights: dict[TransportClass, dict[str, float]],
 ) -> pd.DataFrame:
     """
     Energy per vehicle-km of each bus powertrain in each ATB year, in MJ.
 
-    School buses are the mean of the ATB class 3 and class 7 school buses, transit
-    buses the class 8 transit bus. The ATB gives miles per diesel gallon equivalent:
+    School and transit buses are the mean of the ATB classes of `bus_weights`
+    (`atb_classes.bus_class_weights`). The ATB gives miles per diesel gallon equivalent:
     combustion and fuel cell powertrains turn it to energy with the HHV of a gallon
     of diesel (GREET), battery-electric ones with the ATB's 37.95 kWh per gallon
     equivalent. The ATB has no gasoline or natural gas bus, so they take diesel's (as
@@ -339,6 +342,7 @@ def bus_atb_consumption(
     - atb: see `loaders.get_atb_vehicles`
     - regen: see `loaders.get_regen_intercity_efficiency`
     - trajectory: the ATB technology trajectory
+    - bus_weights: the ATB classes of the school and transit buses
 
     Returns columns `transport_class`, `powertrain`, `year` and `consumption`.
 
@@ -347,41 +351,36 @@ def bus_atb_consumption(
     ValueError
         If a class lacks a powertrain in a year the others have.
     """
-    classes = {
-        TransportClass.SchoolBuses: ["Class 3 Medium School", "Class 7 Medium School"],
-        TransportClass.TransitBuses: ["Class 8 Transit Heavy"],
-    }
-    details = {
-        "Diesel ICE Vehicle": [
-            Powertrain.Diesel,
-            Powertrain.Gasoline,
-            Powertrain.CompressedNaturalGas,
-        ],
-        "Diesel Parallel Hybrid Electric Vehicle": [Powertrain.DieselHybrid],
-        "Battery Electric Vehicle": [Powertrain.BatteryElectric],
-        "Hydrogen Fuel Cell Electric Vehicle": [Powertrain.FuelCell],
-        "Hydrogen Fuel Cell Hybrid Electric Vehicle": [Powertrain.FuelCellHybrid],
-    }
+    proxies = {Powertrain.Diesel: [
+        Powertrain.Diesel,
+        Powertrain.Gasoline,
+        Powertrain.CompressedNaturalGas,
+    ]}
     economy = atb.loc[
         (atb["trajectory"] == trajectory)
-        & (atb["metric"] == "Fuel Economy (mi/dge)")
-        & atb["detail"].isin(list(details))
+        & (atb["metric"] == "fuel_economy")
+        & (atb["segment"] == "medium_heavy")
+        & ~atb["powertrain"].isin([Powertrain.DieselPlugInHybrid])
     ]
     rows: list[tuple[TransportClass, Powertrain, int, float]] = []
-    for transport_class, atb_classes in classes.items():
-        selected = economy.loc[economy["vehicle_class"].isin(atb_classes)]
-        for (detail, year), group in selected.groupby(["detail", "year"]):
-            if sorted(group["vehicle_class"]) != sorted(atb_classes):
+    for transport_class, weights in bus_weights.items():
+        selected = economy.loc[economy["vehicle_class"].isin(list(weights))]
+        for (powertrain, year), group in selected.groupby(["powertrain", "year"]):
+            if sorted(group["vehicle_class"]) != sorted(weights):
                 raise ValueError(
-                    f"ATB {trajectory} {year}: {detail} lacks some of {atb_classes}"
+                    f"ATB {trajectory} {year}: {powertrain.value} lacks some of "
+                    + f"{sorted(weights)}"
                 )
-            energy = [
-                atb_energy_per_km(value, detail == "Battery Electric Vehicle")
-                for value in group["value"]
-            ]
+            energy = sum(
+                weights[r.vehicle_class]
+                * atb_energy_per_km(
+                    r.value, powertrain.is_battery_electric(), r.gallon_equivalent
+                )
+                for r in group.itertuples()
+            )
             rows.extend(
-                (transport_class, powertrain, int(year), float(np.mean(energy)))
-                for powertrain in details[str(detail)]
+                (transport_class, p, int(year), float(energy))
+                for p in proxies.get(powertrain, [powertrain])
             )
     transit = pd.DataFrame(
         rows, columns=["transport_class", "powertrain", "year", "consumption"]
@@ -390,17 +389,18 @@ def bus_atb_consumption(
     transit_by_year = transit.loc[
         transit["transport_class"] == TransportClass.TransitBuses
     ]
-    regen_keys = {
-        Powertrain.Diesel: "icev-dsl",
-        Powertrain.Gasoline: "icev-dsl",
-        Powertrain.BatteryElectric: "bev",
-        Powertrain.FuelCell: "hfcv",
+    # The REGEN powertrain whose consumption an intercity bus powertrain follows
+    regen_powertrain = {
+        Powertrain.Diesel: Powertrain.Diesel,
+        Powertrain.Gasoline: Powertrain.Diesel,
+        Powertrain.BatteryElectric: Powertrain.BatteryElectric,
+        Powertrain.FuelCell: Powertrain.FuelCell,
     }
     for row in transit_by_year.itertuples():
-        if row.powertrain in regen_keys:
+        if row.powertrain in regen_powertrain:
             ratio = regen_consumption(
-                regen, regen_keys[row.powertrain], row.year
-            ) / regen_consumption(regen, "icev-dsl", row.year)
+                regen, regen_powertrain[row.powertrain], row.year
+            ) / regen_consumption(regen, Powertrain.Diesel, row.year)
             diesel = transit_by_year.loc[
                 (transit_by_year["powertrain"] == Powertrain.Diesel)
                 & (transit_by_year["year"] == row.year),
@@ -434,12 +434,12 @@ def bus_atb_consumption(
     ).reset_index(drop=True)
 
 
-def regen_consumption(regen: pd.DataFrame, technology: str, year: int) -> float:
-    """Energy use per mile (inverse of the mpg-e) of a REGEN intercity bus technology
+def regen_consumption(regen: pd.DataFrame, powertrain: Powertrain, year: int) -> float:
+    """Energy use per mile (inverse of the mpg-e) of a REGEN intercity bus powertrain
     at the last REGEN year at or before `year` (the first if all are after it)."""
-    rows = regen.loc[regen["technology"] == technology]
+    rows = regen.loc[regen["powertrain"] == powertrain]
     if rows.empty:
-        raise ValueError(f"REGEN intercity bus: no {technology}")
+        raise ValueError(f"REGEN intercity bus: no {powertrain.value}")
     return 1 / previous_observation(rows.set_index("year")["value"], year)
 
 
@@ -502,27 +502,23 @@ def motorcycle_year(
     powertrain in `year`, for one province: the CEUD intensity (MJ per passenger-km)
     of the year, or of `base_year` after it, times the load, times after `base_year`
     the GCAM vehicle intensity of the powertrain relative to the base year's
-    gasoline ("Liquids") motorcycle, each at its last GCAM year at or before.
+    gasoline motorcycle, each at its last GCAM year at or before.
     """
     C = TransportClass.Motorcycles
     year_used = min(year, base_year)
     index = 1.0
     if year > base_year:
-        technologies = {
-            Powertrain.Gasoline: "Liquids",
-            Powertrain.BatteryElectric: "BEV",
-        }
-        if powertrain not in technologies:
+        if powertrain not in (Powertrain.Gasoline, Powertrain.BatteryElectric):
             raise ValueError(f"No GCAM motorcycle intensity for {powertrain.value}")
         series = {
-            technology: gcam.loc[gcam["technology"] == technology].set_index("year")[
+            technology: gcam.loc[gcam["powertrain"] == technology].set_index("year")[
                 "value"
             ]
-            for technology in ("Liquids", technologies[powertrain])
+            for technology in (Powertrain.Gasoline, powertrain)
         }
-        index = previous_observation(
-            series[technologies[powertrain]], year
-        ) / previous_observation(series["Liquids"], base_year)
+        index = previous_observation(series[powertrain], year) / previous_observation(
+            series[Powertrain.Gasoline], base_year
+        )
     try:
         load_used = load[(C, year_used)]
         return load_used, intensity[(C, year_used)] * index * load_used
@@ -633,7 +629,7 @@ def road_efficiencies(
     return wanted.assign(efficiency=efficiencies).reset_index(drop=True)
 
 
-def medium_truck_weights(counts: pd.Series, atb_classes: list[str]) -> dict[str, float]:
+def medium_truck_weights(counts: pd.Series, classes: pd.DataFrame) -> dict[str, float]:
     """
     Weight of each NREL ATB medium-duty class in the medium truck: the share of
     each GVWR class in the registered fleet, split equally between the freight
@@ -642,28 +638,24 @@ def medium_truck_weights(counts: pd.Series, atb_classes: list[str]) -> dict[str,
 
     params:
     - counts: vehicles by GVWR class number (see `loaders.get_mto_gvwr_counts`)
-    - atb_classes: the ATB's vehicle classes, e.g. "Class 4 Medium Box"
+    - classes: the ATB's medium and heavy-duty classes (`atb_classes.medium_heavy_classes`)
 
-    >>> weights = medium_truck_weights(
-    ...     pd.Series({3: 3.0, 4: 1.0}),
-    ...     ["Class 3 Medium Van", "Class 3 Medium School", "Class 4 Medium Box", "Class 4 Medium Service"],
-    ... )
-    >>> weights
-    {'Class 3 Medium Van': 0.75, 'Class 4 Medium Box': 0.125, 'Class 4 Medium Service': 0.125}
+    >>> classes = pd.DataFrame({
+    ...     "vehicle_class": ["Van3", "School3", "Box4", "Service4"],
+    ...     "gvwr_class": [3, 3, 4, 4], "vocation": ["other", "school", "other", "other"],
+    ... })
+    >>> medium_truck_weights(pd.Series({3: 3.0, 4: 1.0}), classes)
+    {'Van3': 0.75, 'Box4': 0.125, 'Service4': 0.125}
 
     Raises
     ------
     ValueError
         If a GVWR class has no freight class in the ATB.
     """
-    excluded = ("School", "Transit", "Refuse")
+    freight = classes.loc[~classes["vocation"].isin(["school", "transit", "refuse"])]
     weights: dict[str, float] = {}
     for gvwr, count in counts.items():
-        labels = sorted(
-            c
-            for c in set(atb_classes)
-            if c.startswith(f"Class {gvwr} ") and not any(e in c for e in excluded)
-        )
+        labels = sorted(freight.loc[freight["gvwr_class"] == gvwr, "vehicle_class"])
         if not labels:
             raise ValueError(f"The ATB has no freight vehicle of class {gvwr}")
         share = float(count) / float(counts.sum())
@@ -709,22 +701,36 @@ def haul_shares(
     return shares
 
 
-def heavy_truck_weights(shares: dict[str, float]) -> dict[str, float]:
+def heavy_truck_weights(
+    shares: dict[str, float], classes: pd.DataFrame
+) -> dict[str, float]:
     """
-    Weight of each NREL ATB class 8 vocation in the heavy truck: the regional share
-    split equally between the beverage, drayage and regional day cabs, the long-haul
-    share to the sleeper cab.
+    Weight of each NREL ATB heavy-duty class in the heavy truck: the regional share
+    split equally between the regional-haul classes (the day cabs), the long-haul
+    share between the long-haul ones (the sleeper cab).
 
-    >>> heavy_truck_weights({"regional": 0.75, "long_haul": 0.25})
-    {'Class 8 Beverage DayCab': 0.25, 'Class 8 Drayage DayCab': 0.25, 'Class 8 Regional DayCab': 0.25, 'Class 8 Longhaul Sleeper': 0.25}
+    params:
+    - shares: see `haul_shares`
+    - classes: see `medium_truck_weights`
+
+    >>> classes = pd.DataFrame({
+    ...     "vehicle_class": ["A", "B", "S", "R"], "gvwr_class": [8] * 4,
+    ...     "vocation": ["regional_haul", "regional_haul", "long_haul", "refuse"],
+    ... })
+    >>> heavy_truck_weights({"regional": 0.75, "long_haul": 0.25}, classes)
+    {'A': 0.375, 'B': 0.375, 'S': 0.25}
+
+    Raises
+    ------
+    ValueError
+        If the ATB has no class of a haul.
     """
-    regional = [
-        "Class 8 Beverage DayCab",
-        "Class 8 Drayage DayCab",
-        "Class 8 Regional DayCab",
-    ]
-    weights = {c: shares["regional"] / len(regional) for c in regional}
-    weights["Class 8 Longhaul Sleeper"] = shares["long_haul"]
+    weights: dict[str, float] = {}
+    for haul, vocation in (("regional", "regional_haul"), ("long_haul", "long_haul")):
+        names = sorted(classes.loc[classes["vocation"] == vocation, "vehicle_class"])
+        if not names:
+            raise ValueError(f"The ATB has no {vocation} truck")
+        weights.update({name: shares[haul] / len(names) for name in names})
     return weights
 
 
@@ -743,30 +749,29 @@ def truck_atb_consumption(
     ValueError
         If a class lacks a powertrain in a year the others have.
     """
-    details = {
-        "Diesel ICE Vehicle": [Powertrain.Diesel, Powertrain.Gasoline],
-        "Diesel Parallel Hybrid Electric Vehicle": [Powertrain.DieselHybrid],
-        "Battery Electric Vehicle": [Powertrain.BatteryElectric],
-        "Hydrogen Fuel Cell Electric Vehicle": [Powertrain.FuelCell],
-        "Hydrogen Fuel Cell Hybrid Electric Vehicle": [Powertrain.FuelCellHybrid],
-    }
+    proxies = {Powertrain.Diesel: [Powertrain.Diesel, Powertrain.Gasoline]}
     economy = atb.loc[
         (atb["trajectory"] == trajectory)
-        & (atb["metric"] == "Fuel Economy (mi/dge)")
-        & atb["detail"].isin(list(details))
+        & (atb["metric"] == "fuel_economy")
+        & (atb["segment"] == "medium_heavy")
+        & ~atb["powertrain"].isin([Powertrain.DieselPlugInHybrid])
         & atb["vehicle_class"].isin(list(weights))
     ]
     consumption: dict[tuple[Powertrain, int], float] = {}
-    for (detail, year), group in economy.groupby(["detail", "year"]):
+    for (powertrain, year), group in economy.groupby(["powertrain", "year"]):
         if sorted(group["vehicle_class"]) != sorted(weights):
-            raise ValueError(f"ATB {trajectory} {year}: {detail} lacks some of {sorted(weights)}")
+            raise ValueError(
+                f"ATB {trajectory} {year}: {powertrain.value} lacks some of {sorted(weights)}"
+            )
         energy = sum(
             weights[row.vehicle_class]
-            * atb_energy_per_km(row.value, detail == "Battery Electric Vehicle")
+            * atb_energy_per_km(
+                row.value, powertrain.is_battery_electric(), row.gallon_equivalent
+            )
             for row in group.itertuples()
         )
-        for powertrain in details[str(detail)]:
-            consumption[(powertrain, int(year))] = float(energy)
+        for p in proxies.get(powertrain, [powertrain]):
+            consumption[(p, int(year))] = float(energy)
     return consumption
 
 
@@ -782,7 +787,7 @@ def truck_efficiency_notes(ceud_year: int) -> str:
 
 
 def truck_class_weights(
-    atb_classes: list[str],
+    classes: pd.DataFrame,
     medium_counts: pd.Series,
     freight: pd.DataFrame,
     provinces: list[CANOEProvince],
@@ -791,14 +796,17 @@ def truck_class_weights(
     Weight of each ATB class in each truck class and province: medium trucks by the
     GVWR classes of `medium_counts` (Ontario's registered fleet, for every province),
     heavy ones by the province's regional and long-haul tonne-km (`haul_shares`).
+
+    params:
+    - classes: the ATB's medium and heavy-duty classes (`atb_classes.medium_heavy_classes`)
     """
-    medium = medium_truck_weights(medium_counts, atb_classes)
+    medium = medium_truck_weights(medium_counts, classes)
     shares = haul_shares(freight, provinces)
     weights: dict[tuple[CANOEProvince, TransportClass], dict[str, float]] = {}
     for province in provinces:
         weights[(province, TransportClass.MediumTrucks)] = medium
         weights[(province, TransportClass.HeavyTrucks)] = heavy_truck_weights(
-            shares[province]
+            shares[province], classes
         )
     return weights
 

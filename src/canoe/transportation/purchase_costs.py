@@ -19,7 +19,6 @@ from canoe.common import CANOEProvince
 
 from .costs import manufacturing_costs
 from .ldv_efficiencies import LDV_CLASSES, ceud_class
-from .phev import bus_phev_weights
 from .technology_catalog import Powertrain, TransportClass
 
 
@@ -38,35 +37,22 @@ def ldv_atb_prices(
     ValueError
         If a size class lacks a powertrain in a year the others have.
     """
-    P = Powertrain
-    details = {
-        "Gasoline ICE Vehicle (spark ignition)": P.Gasoline,
-        "Diesel Conventional Compression Ignition Vehicle": P.Diesel,
-        "Compressed Natural Gas Conventional Vehicle": P.CompressedNaturalGas,
-        "Gasoline Power Split Hybrid Electric Vehicle": P.GasolineHybrid,
-        "Gasoline Extended Range Plug-in Hybrid Electric Vehicle (35-mile electric range)": P.GasolinePlugInHybrid35,
-        "Gasoline Extended Range Plug-in Hybrid Electric Vehicle (50-mile electric range)": P.GasolinePlugInHybrid50,
-        "Hydrogen Fuel Cell Electric Vehicle": P.FuelCell400,
-        "Battery Electric Vehicle (150-mile range)": P.BatteryElectric150,
-        "Battery Electric Vehicle (200-mile range)": P.BatteryElectric200,
-        "Battery Electric Vehicle (300-mile range)": P.BatteryElectric300,
-        "Battery Electric Vehicle (400-mile range)": P.BatteryElectric400,
-    }
     prices = atb.loc[
         (atb["trajectory"] == trajectory)
-        & (atb["weight_category"] == "Light Duty")
-        & (atb["metric"] == "Modeled Vehicle Price (2022$)")
-        & atb["detail"].isin(list(details))
+        & (atb["segment"] == "light")
+        & (atb["metric"] == "price")
     ]
     result: dict[tuple[str, Powertrain, int], float] = {}
     for ceud, group in weights.loc[weights["basis"] == "atb"].groupby("ceud_class"):
         stock = group.set_index("vehicle_class")["fit_active_stock"].astype(float)
         share = stock / stock.sum()
         mine = prices.loc[prices["vehicle_class"].isin(list(share.index))]
-        for (detail, year), cell in mine.groupby(["detail", "year"]):
+        for (powertrain, year), cell in mine.groupby(["powertrain", "year"]):
             if sorted(cell["vehicle_class"]) != sorted(share.index):
-                raise ValueError(f"ATB price {year}: {detail} lacks some {ceud} classes")
-            result[(str(ceud), details[str(detail)], int(year))] = float(
+                raise ValueError(
+                    f"ATB price {year}: {powertrain.value} lacks some {ceud} classes"
+                )
+            result[(str(ceud), powertrain, int(year))] = float(
                 sum(share[r.vehicle_class] * r.value for r in cell.itertuples())
             )
     return result
@@ -102,52 +88,44 @@ def mhdv_atb_prices(
     ValueError
         If a class lacks a powertrain in a year the others have.
     """
-    P = Powertrain
-    details = {
-        "Diesel ICE Vehicle": [P.Diesel, P.Gasoline, P.CompressedNaturalGas],
-        "Diesel Parallel Hybrid Electric Vehicle": [P.DieselHybrid],
-        "Diesel Series Plug-in Hybrid Electric Vehicle": [P.DieselPlugInHybrid],
-        "Battery Electric Vehicle": [P.BatteryElectric],
-        "Hydrogen Fuel Cell Electric Vehicle": [P.FuelCell],
-        "Hydrogen Fuel Cell Hybrid Electric Vehicle": [P.FuelCellHybrid],
+    proxies = {
+        Powertrain.Diesel: [
+            Powertrain.Diesel,
+            Powertrain.Gasoline,
+            Powertrain.CompressedNaturalGas,
+        ]
     }
     prices = atb.loc[
         (atb["trajectory"] == trajectory)
-        & (atb["weight_category"] == "Medium/Heavy Duty")
-        & (atb["metric"] == "Modeled Vehicle Price (2022$)")
-        & atb["detail"].isin(list(details))
+        & (atb["segment"] == "medium_heavy")
+        & (atb["metric"] == "price")
         & atb["vehicle_class"].isin(list(weights))
     ]
     result: dict[tuple[Powertrain, int], float] = {}
-    for (detail, year), cell in prices.groupby(["detail", "year"]):
+    for (powertrain, year), cell in prices.groupby(["powertrain", "year"]):
         if sorted(cell["vehicle_class"]) != sorted(weights):
-            raise ValueError(f"ATB price {year}: {detail} lacks some of {sorted(weights)}")
+            raise ValueError(
+                f"ATB price {year}: {powertrain.value} lacks some of {sorted(weights)}"
+            )
         price = sum(weights[r.vehicle_class] * r.value for r in cell.itertuples())
-        for powertrain in details[str(detail)]:
-            result[(powertrain, int(year))] = float(price)
+        for p in proxies.get(powertrain, [powertrain]):
+            result[(p, int(year))] = float(price)
     return result
 
 
 def mhdv_prices_by_class(
     atb: pd.DataFrame,
     trajectory: str,
-    truck_weights: dict[tuple[CANOEProvince, TransportClass], dict[str, float]],
-    provinces: list[CANOEProvince],
+    heavy_weights: dict[tuple[CANOEProvince, TransportClass], dict[str, float]],
 ) -> dict[tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]]:
     """
-    `mhdv_atb_prices` of every truck class and province (weights of
-    `efficiencies.truck_class_weights`) and of the school and transit buses, the same
-    in every province (`phev.bus_phev_weights`).
+    `mhdv_atb_prices` of every truck and bus class and province, with their ATB class
+    weights (`atb_classes.with_bus_weights`).
     """
-    result = {
+    return {
         key: mhdv_atb_prices(atb, trajectory, weights)
-        for key, weights in truck_weights.items()
+        for key, weights in heavy_weights.items()
     }
-    for transport_class, weights in bus_phev_weights().items():
-        prices = mhdv_atb_prices(atb, trajectory, weights)
-        for province in provinces:
-            result[(province, transport_class)] = prices
-    return result
 
 
 def price_at(points: dict[int, float], year: int) -> float:
