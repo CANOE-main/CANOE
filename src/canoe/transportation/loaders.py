@@ -8,6 +8,7 @@ fix. They return tidy frames; everything downstream is independent of the source
 layout.
 """
 
+import re
 from importlib.resources import files
 from pathlib import Path
 
@@ -1592,6 +1593,288 @@ def get_faa_aircraft_service(cache_config: GoldConnectorConfig) -> pd.DataFrame:
             "currency",
             "currency_year",
         ],
+    )
+
+
+def read_dunsky_report_cells(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Cells of the tables of Dunsky Energy & Climate (2024), Electric Vehicle Charging
+    Infrastructure Needs in Canada (cached as `dunsky_report_cells`): columns
+    `table_id`, `row`, `column`, `is_header`, `text` and `value` (the number in the
+    text, NaN if none).
+    """
+    logger.debug("Loading cached Dunsky charging infrastructure report")
+    return pd.read_parquet(cached_dataset_path(cache_config, "dunsky_report_cells"))
+
+
+def dunsky_table(cells: pd.DataFrame, table_id: str) -> tuple[pd.DataFrame, dict[int, int]]:
+    """
+    The body of a Dunsky table, one row per table row and one column per table column
+    with the cells' `text`, and the year of each column whose header is a year.
+
+    Raises
+    ------
+    ValueError
+        If the table is not in the cells.
+    """
+    table = cells.loc[cells["table_id"] == table_id]
+    if table.empty:
+        raise ValueError(f"Dunsky table {table_id} not found")
+    header = table.loc[table["is_header"]]
+    years = {
+        int(r.column): int(r.value)
+        for r in header.itertuples()
+        if pd.notna(r.value) and 2000 <= r.value <= 2100
+    }
+    body = table.loc[~table["is_header"]].pivot(index="row", columns="column", values="text")
+    return body, years
+
+
+def dunsky_count(text: str) -> float:
+    """A Dunsky port count; "-" is none.
+
+    >>> dunsky_count("3,175"), dunsky_count("-")
+    (3175.0, 0.0)
+    """
+    return 0.0 if text.strip() == "-" else float(text.replace(",", ""))
+
+
+def dunsky_charger_ports(cells: pd.DataFrame) -> pd.DataFrame:
+    """
+    Ports of each charger type that Dunsky projects in Canada by year (2025 to
+    2040):
+
+    - light-duty (Table 6, base case with high access to home charging): L1 at home;
+      L2 at home, community and workplace; DCFC community, corridor and rural, and
+      taxis and ride-hailing. The private "L2 - work" row is left out: it repeats the
+      public workplace ports, which the report counts in both totals.
+    - medium and heavy-duty (Table 38, Policy Reference scenario): public and private
+      overnight (50 kW), fast (350 kW) and ultra-fast (2 MW) ports.
+
+    Returns columns `infrastructure`, `port`, `year` and `ports`, the ports of a type
+    summed over its rows.
+
+    Raises
+    ------
+    ValueError
+        If a table has a port label unknown here, or the scenario is missing.
+    """
+    LDV = Infrastructure.LightDutyChargers
+    MHDV = Infrastructure.MediumHeavyDutyChargers
+    LDV_PORTS = {
+        "L1 - home": "L1",
+        "L2 - home": "L2",
+        "L2 - community": "L2",
+        "L2 - workplace": "L2",
+        "DCFC - community": "DCFC",
+        "DCFC - corridor + rural": "DCFC",
+        "DCFC - taxis + rideshare": "DCFC",
+    }
+    LDV_IGNORED = {
+        "L2 - work",
+        "Total - DCFC",
+        "Total - L2",
+        "Total – Public ports",
+        "Total Private",
+    }
+    MHDV_PORTS = {"Overnight": "overnight", "FC": "fast", "UFC": "ultrafast"}
+    MHDV_IGNORED = {"Total", "Total Ports"}
+    # table id, infrastructure, scenario, column of the port label, ports, ignored
+    TABLES = [
+        ("t6", LDV, "High access to home charging (base case)", 1, LDV_PORTS, LDV_IGNORED),
+        ("t38", MHDV, "Policy Reference (primary scenario)", 2, MHDV_PORTS, MHDV_IGNORED),
+    ]
+    counts: dict[tuple[Infrastructure, str, int], float] = {}
+    for table_id, infrastructure, scenario, label, ports, ignored in TABLES:
+        body, years = dunsky_table(cells, table_id)
+        rows = body.loc[body[0] == scenario]
+        if rows.empty:
+            raise ValueError(f"Dunsky {table_id}: no {scenario} rows")
+        for _, row in rows.iterrows():
+            if row[label] in ignored:
+                continue
+            if row[label] not in ports:
+                raise ValueError(f"Dunsky {table_id}: unknown port {row[label]}")
+            for column, year in years.items():
+                key = (infrastructure, ports[row[label]], year)
+                counts[key] = counts.get(key, 0.0) + dunsky_count(row[column])
+    return pd.DataFrame(
+        [(i, p, y, n) for (i, p, y), n in counts.items()],
+        columns=["infrastructure", "port", "year", "ports"],
+    )
+
+
+def dunsky_port_powers(cells: pd.DataFrame) -> pd.DataFrame:
+    """
+    Power of a port of each charger type (kW), as the previous module took it:
+    light-duty L1 at home and public L2 from Table 30 (average nameplate power by
+    year, 2025 to 2050), DCFC from Table 12 (the average power its cost is for, 2025
+    to 2040); medium and heavy-duty from Table 21 (one power for every year).
+
+    Returns columns `infrastructure`, `port`, `year` (NaN for every year) and `power`.
+
+    Raises
+    ------
+    ValueError
+        If a table has a port label or a DCFC cell unknown here.
+    """
+    LDV = Infrastructure.LightDutyChargers
+    MHDV = Infrastructure.MediumHeavyDutyChargers
+    INSTALLED = {"Home - L1": "L1", "Public - L2": "L2"}
+    INSTALLED_IGNORED = {
+        "Public - DCFC",
+        "Public - DCFC - commercial",
+        "Workplace",
+        "Home - L2",
+    }
+    MHDV_PORTS = {"Overnight": "overnight", "Fast Charge": "fast", "Ultra-Fast Charge": "ultrafast"}
+    rows: list[tuple[Infrastructure, str, float, float]] = []
+    body, years = dunsky_table(cells, "t430")  # Table 30
+    for _, row in body.iterrows():
+        if row[0] in INSTALLED_IGNORED:
+            continue
+        if row[0] not in INSTALLED:
+            raise ValueError(f"Dunsky Table 30: unknown charging type {row[0]}")
+        rows.extend((LDV, INSTALLED[row[0]], year, float(row[c])) for c, year in years.items())
+    body, years = dunsky_table(cells, "t12")
+    for column, year in years.items():
+        rows.append((LDV, "DCFC", year, dunsky_dcfc_cost(body.loc[body[0] == "DCFC", column].iloc[0])[1]))
+    body, _ = dunsky_table(cells, "t21")
+    for _, row in body.iterrows():
+        if row[0] not in MHDV_PORTS:
+            raise ValueError(f"Dunsky Table 21: unknown port {row[0]}")
+        rows.append((MHDV, MHDV_PORTS[row[0]], float("nan"), dunsky_count(row[1])))
+    return pd.DataFrame(rows, columns=["infrastructure", "port", "year", "power"])
+
+
+def dunsky_dcfc_cost(text: str) -> tuple[float, float]:
+    """
+    Cost (dollars) and power (kW) of a DCFC cell of Dunsky Table 12.
+
+    >>> dunsky_dcfc_cost("$160,000 (125 kW average)")
+    (160000.0, 125.0)
+
+    Raises
+    ------
+    ValueError
+        If the cell is not "$cost (power kW average)".
+    """
+    found = re.fullmatch(r"\$([\d,]+) \((\d+) kW average\)", text.strip())
+    if found is None:
+        raise ValueError(f"Dunsky Table 12: unknown DCFC cell {text}")
+    return float(found[1].replace(",", "")), float(found[2])
+
+
+def dunsky_port_costs(cells: pd.DataFrame) -> pd.DataFrame:
+    """
+    Installation and equipment cost of a port of each charger type by year (2025 to
+    2040, CAD 2022): light-duty L2 and DCFC (Table 12; the L1 is not in the report,
+    see `get_manual_infrastructure_costs`), medium and heavy-duty (Table 21).
+
+    Returns columns `infrastructure`, `port`, `year`, `cost`, `currency` and
+    `currency_year`.
+
+    Raises
+    ------
+    ValueError
+        If a table has a port label unknown here.
+    """
+    LDV = Infrastructure.LightDutyChargers
+    MHDV = Infrastructure.MediumHeavyDutyChargers
+    MHDV_PORTS = {"Overnight": "overnight", "Fast Charge": "fast", "Ultra-Fast Charge": "ultrafast"}
+    rows: list[tuple[Infrastructure, str, int, float]] = []
+    body, years = dunsky_table(cells, "t12")
+    for _, row in body.iterrows():
+        if row[0] not in ("L2", "DCFC"):
+            raise ValueError(f"Dunsky Table 12: unknown port {row[0]}")
+        for column, year in years.items():
+            cost = (
+                dunsky_dcfc_cost(row[column])[0]
+                if row[0] == "DCFC"
+                else float(row[column].replace("$", "").replace(",", ""))
+            )
+            rows.append((LDV, row[0], year, cost))
+    body, years = dunsky_table(cells, "t21")
+    for _, row in body.iterrows():
+        if row[0] not in MHDV_PORTS:
+            raise ValueError(f"Dunsky Table 21: unknown port {row[0]}")
+        for column, year in years.items():
+            rows.append(
+                (MHDV, MHDV_PORTS[row[0]], year, float(row[column].replace("$", "").replace(",", "")))
+            )
+    return pd.DataFrame(rows, columns=["infrastructure", "port", "year", "cost"]).assign(
+        currency="CAD", currency_year=2022
+    )
+
+
+def get_manual_infrastructure_costs(
+    cache_config: GoldConnectorConfig,
+) -> tuple[pd.DataFrame, pd.DataFrame, float]:
+    """
+    Costs of the previous module's reviewed table of charger and H2 station parameters
+    (`charger_parameters.csv`, cached as `transport_manual_chargers`): the cost of a
+    home L1 charger port (NREL, Lommele et al.; USD 2021), the fixed cost of the
+    chargers as a share of their capital cost (Open Energy Outlook, after Borlaug et
+    al. 2021), and the capital and fixed cost of the H2 stations per PJ a year (Open
+    Energy Outlook 2022 from IEA The Future of Hydrogen 2019; USD 2018). Its
+    utilisations, efficiencies and existing port shares are not costs and are left out.
+
+    Returns the port costs (columns as `dunsky_port_costs`, year NaN for every year),
+    the station costs (columns `infrastructure`, `investment` and `fixed`, M$ per PJ a
+    year, `currency`, `currency_year`) and the fixed to capital cost ratio.
+
+    Raises
+    ------
+    ValueError
+        If the table has a row unknown here, or misses a cost.
+    """
+    STATIONS = {
+        "ldv": Infrastructure.LightDutyH2Stations,
+        "mhdv": Infrastructure.MediumHeavyDutyH2Stations,
+    }
+    IGNORED = {
+        "max_annual_utilization",
+        "existing_private_L1_share",
+        "existing_private_L2_share",
+        "efficiency",
+    }
+    logger.debug("Loading cached manual charger and H2 station costs")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "transport_manual_chargers"))
+    ports = []
+    stations: dict[Infrastructure, dict[str, object]] = {}
+    ratios = []
+    for row in raw.itertuples():
+        if row.parameter in IGNORED:
+            continue
+        if (row.category, row.sub_category, row.parameter) == ("charger", "ldv", "L1_capex"):
+            ports.append(
+                (Infrastructure.LightDutyChargers, "L1", float("nan"), float(row.value), str(row.unit), int(row.currency_year))
+            )
+        elif (row.category, row.sub_category, row.parameter) == ("charger", "all", "fixed_to_capex_ratio"):
+            ratios.append(float(row.value))
+        elif row.category == "h2_refuel" and row.sub_category in STATIONS and row.parameter in (
+            "capex_per_PJ_year",
+            "fixed_cost_per_PJ_year",
+        ):
+            if row.unit not in ("M CAD", "M USD"):
+                raise ValueError(f"Manual H2 station costs: unknown unit {row.unit}")
+            station = stations.setdefault(STATIONS[row.sub_category], {})
+            station["investment" if row.parameter == "capex_per_PJ_year" else "fixed"] = float(row.value)
+            station["currency"] = row.unit.split()[1]
+            station["currency_year"] = int(row.currency_year)
+        else:
+            raise ValueError(
+                f"Manual chargers: unknown row {row.category} {row.sub_category} {row.parameter}"
+            )
+    if len(ports) != 1 or len(ratios) != 1 or set(stations) != set(STATIONS.values()):
+        raise ValueError("Manual chargers: missing L1 cost, fixed cost ratio or station costs")
+    return (
+        pd.DataFrame(ports, columns=["infrastructure", "port", "year", "cost", "currency", "currency_year"]),
+        pd.DataFrame(
+            [(i, s["investment"], s["fixed"], s["currency"], s["currency_year"]) for i, s in stations.items()],
+            columns=["infrastructure", "investment", "fixed", "currency", "currency_year"],
+        ),
+        ratios[0],
     )
 
 

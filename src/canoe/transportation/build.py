@@ -56,6 +56,13 @@ from .entities import (
     build_vehicle_technologies,
 )
 from .ev_ranges import classify_bev_ratings, omega_range_shares
+from .infrastructure_costs import (
+    infrastructure_fixed_cost_notes,
+    infrastructure_fixed_costs,
+    infrastructure_investment_cost_notes,
+    infrastructure_investment_costs,
+    port_shares,
+)
 from .ldv_efficiencies import (
     class_ratings,
     classify_ratings,
@@ -81,6 +88,9 @@ from .loaders import (
     ceud_road_fleet,
     ceud_road_use,
     ceud_truck_use,
+    dunsky_charger_ports,
+    dunsky_port_costs,
+    dunsky_port_powers,
     get_atb_phev,
     get_atb_vehicles,
     get_bean_maintenance,
@@ -93,6 +103,7 @@ from .loaders import (
     get_gcam_motorcycle_maintenance,
     get_gcam_motorcycle_price,
     get_ldv_class_weights,
+    get_manual_infrastructure_costs,
     get_manual_lifetimes,
     get_manual_offroad_capital_costs,
     get_manual_offroad_efficiencies,
@@ -111,6 +122,7 @@ from .loaders import (
     get_regen_intercity_price,
     get_vehicle_registrations,
     read_ceud_transportation,
+    read_dunsky_report_cells,
 )
 from .offroad_costs import (
     offroad_investment_cost_notes,
@@ -760,12 +772,56 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             cfg.chargers.light_duty_charging_flexibility,
             cfg.chargers.medium_heavy_duty_utilisation,
         )
+        port_costs, station_costs, charger_fixed_ratio = get_manual_infrastructure_costs(
+            cfg.data_cache_config
+        )
+        dunsky = read_dunsky_report_cells(cfg.data_cache_config)
+        port_costs = pd.concat([dunsky_port_costs(dunsky), port_costs], ignore_index=True)
+        infrastructure_cost_args = (
+            port_shares(dunsky_charger_ports(dunsky)),
+            dunsky_port_powers(dunsky),
+            port_costs,
+            station_costs,
+        )
+        infrastructure_conversions = {
+            basis: currency_conversion_factor(*basis, cfg.model_currency_year, *currency_tables)
+            for basis in {
+                *zip(port_costs["currency"], port_costs["currency_year"].astype(int)),
+                *zip(station_costs["currency"], station_costs["currency_year"].astype(int)),
+            }
+        }
+        infrastructure_keys = ["region", "infrastructure", "vintage"]
         infrastructure_parameters = replace(
             infrastructure_parameters,
             existing_capacity=without_negligible_capacity(
                 infrastructure_parameters.existing_capacity,
                 cfg.existing_capacity_tolerance,
             ),
+            investment_cost=with_rows_replaced(
+                infrastructure_parameters.investment_cost,
+                infrastructure_investment_costs(
+                    infrastructure_parameters.investment_cost,
+                    *infrastructure_cost_args,
+                    infrastructure_conversions,
+                    model_projection_years,
+                ),
+                infrastructure_keys,
+            ),
+            investment_cost_notes=infrastructure_investment_cost_notes(),
+            fixed_cost=with_rows_replaced(
+                infrastructure_parameters.fixed_cost,
+                infrastructure_fixed_costs(
+                    infrastructure_parameters.fixed_cost,
+                    *infrastructure_cost_args,
+                    charger_fixed_ratio,
+                    infrastructure_conversions,
+                    cfg.existing_periods,
+                    first_period,
+                    model_projection_years,
+                ),
+                [*infrastructure_keys, "period"],
+            ),
+            fixed_cost_notes=infrastructure_fixed_cost_notes(charger_fixed_ratio),
         )
 
         # Build TEMOA Objects
