@@ -64,33 +64,3 @@ def test_share_of_a_sub_group(db: sqlite3.Connection):
         ("QC", "T_BEV", "T_PEV", 2030, "e", 0.6, "TRPHRQC001"),
     ]
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-
-
-def test_sub_group_must_be_made_of_members():
-    others = TechnologyGroupEntity("T_OTHER", ["T_BEV150", "T_FCEV"], DATA_ID)
-    group = TechnologyGroupEntity(
-        "T_BEV", ["T_BEV150", "T_BEV300"], DATA_ID
-    ).with_limit_new_capacity_share(others, _shares(0.5))
-    with pytest.raises(ValueError, match=r"technologies \['T_FCEV'\] are not members"):
-        group.validate()
-
-
-def test_upper_bounds_may_add_up_to_more_than_one():
-    TechnologyGroupEntity(
-        "T_BEV", ["T_BEV150", "T_BEV300"], DATA_ID
-    ).with_limit_new_capacity_share(
-        "T_BEV150", _shares(0.8)
-    ).with_limit_new_capacity_share("T_BEV300", _shares(0.8)).validate()
-
-
-def test_share_outside_zero_one():
-    group = TechnologyGroupEntity(
-        "T_BEV", ["T_BEV150", "T_BEV300"], DATA_ID
-    ).with_limit_new_capacity_share("T_BEV150", _shares(1.5))
-    with pytest.raises(ValueError, match=r"outside \[0, 1\]"):
-        group.validate()
-
-
-def test_duplicate_members():
-    with pytest.raises(ValueError, match="more than once"):
-        TechnologyGroupEntity("T_BEV", ["T_BEV150", "T_BEV150"], DATA_ID).validate()

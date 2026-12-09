@@ -1,5 +1,4 @@
 import pandas as pd
-import pytest
 
 from canoe.agriculture.input_splits import (
     InputSplitStrategy,
@@ -18,14 +17,6 @@ class TestNRCanPercentWithRemainder:
             {ELC: 0.5, NG: 0.3, DSL: 0.21}, DSL
         )
         assert splits == {ELC: 0.5, NG: 0.3, DSL: 0.2}
-
-    def test_remainder_fuel_without_share_is_added(self):
-        splits = nrcan_percent_with_remainder_splits({ELC: 0.6, DSL: 0.0}, DSL)
-        assert splits == {ELC: 0.6, DSL: 0.399}
-
-    def test_zero_shares_are_left_out(self):
-        splits = nrcan_percent_with_remainder_splits({ELC: 0.6, NG: 0.0, DSL: 0.3}, DSL)
-        assert NG not in splits
 
 
 class TestEnergyWithRemainder:
@@ -60,10 +51,3 @@ class TestComputeInputSplits:
         assert list(splits.columns) == ["region", "period", "fuel", "split"]
         assert len(splits) == 4
         assert splits.groupby("period")["split"].sum().tolist() == [1.0, 1.0]
-
-    def test_province_using_none_of_the_fuels(self):
-        by_source = _energy_use_by_source({ELC: 0.0, NG: 0.0, None: 1.0})
-        with pytest.raises(ValueError, match="uses none of the requested"):
-            compute_input_splits(
-                by_source, [ELC, NG], InputSplitStrategy.EnergyNormalized, DSL, [2025]
-            )

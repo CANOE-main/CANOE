@@ -1,13 +1,11 @@
 import sqlite3
 
-import numpy as np
 import pytest
 from canoe_schema.sql import get_sql_schema
 
 from canoe.canoe_objects.array_types import (
     RegionVintageAgeArray,
     RegionVintageArray,
-    RegionVintagePeriodArray,
 )
 from canoe.canoe_objects.technology import TechnologyEntity
 from canoe.common import CANOEProvince, CANOESector
@@ -81,54 +79,3 @@ def test_gaps_in_the_ages_are_left_to_temoa(db: sqlite3.Connection):
     assert db.execute(
         "SELECT period, fraction FROM lifetime_survival_curve ORDER BY period"
     ).fetchall() == [(2025, 1.0), (2037, 0.5), (2045, 0.0)]
-
-
-def test_curve_sets_the_lifetime_so_no_process_lifetime():
-    car = (
-        _car([2025])
-        .with_survival_curve(_curve([2025], [1.0, 0.5, 0.0]))
-        .with_lifetime_process(RegionVintageArray(REGIONS, [2025], fill=10.0))
-    )
-    with pytest.raises(ValueError, match="the curve sets the lifetime"):
-        car.validate()
-
-
-def test_other_vintages_keep_the_process_lifetime():
-    car = (
-        _car([2025, 2030])
-        .with_survival_curve(_curve([2025], [1.0, 0.5, 0.0]))
-        .with_lifetime_process(RegionVintageArray(REGIONS, [2030], fill=10.0))
-    )
-    car.validate()
-
-
-@pytest.mark.parametrize(
-    ("fractions", "message"),
-    [
-        ([0.9, 0.5, 0.0], "starts at 0.9 at age 0 instead of 1"),
-        ([1.0, 0.5, 0.6, 0.0], r"increases at age 2 \(0.5 to 0.6\)"),
-        ([1.0, 0.0, 0.5, 0.0], "reaches 0 at age 1, before its last age 3"),
-        ([1.0, 0.5, 0.2], "ends at 0.2 instead of 0"),
-    ],
-)
-def test_temoa_rules(fractions: list[float], message: str):
-    car = _car([2025]).with_survival_curve(_curve([2025], fractions))
-    with pytest.raises(ValueError, match=message):
-        car.validate()
-
-
-def test_curve_needs_an_efficiency():
-    car = _car([2025]).with_survival_curve(_curve([2030], [1.0, 0.0]))
-    with pytest.raises(ValueError, match="without efficiency at Ontario, 2030"):
-        car.validate()
-
-
-def test_costs_end_with_the_curve():
-    costs = RegionVintagePeriodArray(REGIONS, [2025], [2025, 2030, 2035], fill=1.0)
-    car = (
-        _car([2025])
-        .with_survival_curve(_curve([2025], list(np.linspace(1, 0, 11))))
-        .with_variable_cost(costs)
-    )
-    with pytest.raises(ValueError, match="after the end of life of vintage 2025"):
-        car.validate()

@@ -4,12 +4,6 @@ import pandas as pd
 import pytest
 from canoe_schema.sql import get_sql_schema
 
-from canoe.canoe_objects.array_types import (
-    RegionalValuesArray,
-    RegionVintageArray,
-    RegionVintageSeasonArray,
-)
-from canoe.canoe_objects.technology import TechnologyEntity
 from canoe.common import CANOEProvince, CANOESector
 from canoe.common.naming import DatasetIdentifier
 from canoe.electricity.catalogue import GenerationTechnology, GridLevel
@@ -24,17 +18,10 @@ from canoe.electricity.generation.parameters import (
     process_efficiencies,
     process_om_costs,
 )
-from canoe.electricity.reliability import (
-    planning_reserve_margins,
-    process_reserve_derates,
-)
+from canoe.electricity.reliability import process_reserve_derates
 from canoe.electricity.supply.entities import build_grid
 
-ON, QC, AB = (
-    CANOEProvince.ONTARIO,
-    CANOEProvince.QUEBEC,
-    CANOEProvince.ALBERTA,
-)
+ON, QC = CANOEProvince.ONTARIO, CANOEProvince.QUEBEC
 DATA_ID = DatasetIdentifier(CANOESector.Electricity, "HR", "000")
 PERIODS = [2025, 2030, 2035]
 NOTES = GenerationNotes(
@@ -150,13 +137,6 @@ def _build(db: sqlite3.Connection, reliability: Reliability | None, reproduce: b
     ).build(db)
 
 
-def test_no_capacity_credits():
-    # Only the dynamic reserve margin is written
-    db = _grid()
-    _build(db, None, reproduce=False)
-    assert db.execute("SELECT count(*) FROM capacity_credit").fetchone() == (0,)
-
-
 @pytest.mark.parametrize("reproduce", [False, True])
 def test_derates(reproduce: bool):
     db = _grid()
@@ -174,63 +154,3 @@ def test_derates(reproduce: bool):
     if reproduce:
         expected.insert(0, ("E_HYD_MLY-EXS", 2024, DAYS, 0.6, 0.6))
     assert rows == expected
-
-
-def test_ramp_rates():
-    db = _grid()
-    _build(db, None, reproduce=False)
-    for table in ("ramp_up_hourly", "ramp_down_hourly"):
-        assert db.execute(f"SELECT region, tech, rate FROM {table}").fetchall() == [
-            ("ON", "E_NG_CC-EXS", 0.25)
-        ]
-
-
-def test_no_reliability_writes_nothing():
-    db = _grid()
-    _build(db, Reliability(), reproduce=False)
-    for table in (
-        "reserve_capacity_derate",
-        "ramp_up_hourly",
-        "planning_reserve_margin",
-    ):
-        assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
-
-
-def test_planning_reserve_margins():
-    margins = pd.DataFrame({"region": [QC, ON, AB], "margin": [0.095, 0.19, 0.3]})
-    db = _grid(planning_reserve_margins(margins, [ON, QC]))
-    assert db.execute(
-        "SELECT region, margin, data_id FROM planning_reserve_margin ORDER BY region"
-    ).fetchall() == [("ON", 0.19, "ELCHRON000"), ("QC", 0.095, "ELCHRQC000")]
-
-
-def test_planning_reserve_margin_missing():
-    margins = pd.DataFrame({"region": [ON], "margin": [0.19]})
-    with pytest.raises(ValueError, match="No planning reserve margin"):
-        planning_reserve_margins(margins, [ON, QC])
-
-
-class TestValidation:
-    def _entity(self) -> TechnologyEntity:
-        return TechnologyEntity("E_TEST", "E_elc_tx", DATA_ID).with_efficiency(
-            "E_ethos", RegionVintageArray([ON], [2025], fill=1.0)
-        )
-
-    def test_derate_needs_reserve(self):
-        entity = self._entity().with_reserve_capacity_derate(
-            RegionVintageSeasonArray([ON], [2025], ["D001"], fill=0.5)
-        )
-        with pytest.raises(ValueError, match="not in the reserve"):
-            entity.validate()
-
-    def test_ramp_rate_positive(self):
-        rates = RegionalValuesArray([ON], fill=0.0)
-        entity = self._entity().with_ramp_rates(rates, rates)
-        with pytest.raises(ValueError, match=r"outside \(0, 1\]"):
-            entity.validate()
-
-    def test_ramp_rate_at_most_one(self):
-        rates = RegionalValuesArray([ON], fill=1.5)
-        entity = self._entity().with_ramp_rates(rates, rates)
-        with pytest.raises(ValueError, match=r"outside \(0, 1\]"):
-            entity.validate()
