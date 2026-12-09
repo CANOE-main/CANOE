@@ -993,6 +993,217 @@ def get_gcam_motorcycle_price(cache_config: GoldConnectorConfig) -> pd.DataFrame
     )
 
 
+def get_gcam_motorcycle_maintenance(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Yearly maintenance cost of a motorcycle over 250 cc in Canada, from the JGCRI
+    GCAM transportation data (UCD "Operating costs (maintenance)", cached as
+    `gcam_ucd_transport`), by technology and year.
+
+    Returns columns `powertrain` (gasoline for "Liquids", battery-electric for
+    "BEV"), `year`, `value` (per vehicle and year), `currency` and `currency_year`
+    (USD of 2005, see `get_gcam_motorcycle_price`).
+
+    Raises
+    ------
+    ValueError
+        If the technologies are not "Liquids" and "BEV", or the unit is not
+        2005$/veh/yr.
+    """
+    logger.debug("Loading cached GCAM UCD transportation data")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "gcam_ucd_transport"))
+    rows = raw.loc[
+        (raw["UCD_region"] == "Canada")
+        & (raw["mode"] == "LDV_2W")
+        & (raw["size.class"] == "Motorcycle (>250cc)")
+        & (raw["variable"] == "Operating costs (maintenance)")
+        & raw["value"].notna()
+    ]
+    if set(rows["UCD_technology"]) != {"Liquids", "BEV"} or set(rows["unit"]) != {
+        "2005$/veh/yr"
+    }:
+        raise ValueError(
+            f"GCAM motorcycle maintenance: technologies {set(rows['UCD_technology'])}, "
+            + f"units {set(rows['unit'])}"
+        )
+    powertrains = {"Liquids": Powertrain.Gasoline, "BEV": Powertrain.BatteryElectric}
+    return pd.DataFrame(
+        {
+            "powertrain": pd.Series(
+                [powertrains[t] for t in rows["UCD_technology"]], dtype=object
+            ),
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].astype(float).to_numpy(),
+            "currency": "USD",
+            "currency_year": 2005,
+        }
+    )
+
+
+def get_burnham_ldv_maintenance(
+    cache_config: GoldConnectorConfig,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Light-duty repair and maintenance cost model of Burnham et al. (2021), as the
+    NREL Transportation ATB 2024 inputs carry it (cached as
+    `atb_transport_input_maintenance_ldv_*`): repair per mile = class multiplier ×
+    powertrain multiplier × baseline repair cost of the vehicle's age × exp(price
+    coefficient × retail price), plus a maintenance cost per mile of the powertrain.
+
+    Returns (baseline repair by age, class multipliers, powertrain multipliers and
+    maintenance):
+    - columns `age`, `value` (USD per mile), `currency` and `currency_year`
+    - columns `vehicle_class` (the ATB's light-duty size classes) and `multiplier`
+    - columns `powertrain` (one row per powertrain of the model that Burnham's stands
+      for: "Plug-in Hybrid" is the 35 and 50-mile ones, "Battery Electric" every
+      range, "Hydrogen Fuel Cell" the 400-mile fuel cell), `multiplier`,
+      `maintenance` (USD per mile), `currency` and `currency_year`
+
+    Raises
+    ------
+    ValueError
+        If a powertrain label is unknown, or the tables have different or several
+        dollar years.
+    """
+    logger.debug("Loading cached ATB light-duty maintenance (Burnham)")
+    prefix = "atb_transport_input_maintenance_ldv"
+    baseline = pd.read_parquet(
+        cached_dataset_path(cache_config, f"{prefix}_baseline_repair_cost")
+    )
+    classes = pd.read_parquet(
+        cached_dataset_path(cache_config, f"{prefix}_class_multipliers")
+    )
+    multipliers = pd.read_parquet(
+        cached_dataset_path(cache_config, f"{prefix}_powertrain_multipliers")
+    )
+    maintenance = pd.read_parquet(
+        cached_dataset_path(cache_config, f"{prefix}_maintenance_cost")
+    )
+    years = set(baseline["dollar_year"]) | set(maintenance["dollar_year"])
+    if len(years) != 1:
+        raise ValueError(f"Burnham maintenance tables in dollar years {years}")
+    year = int(next(iter(years)))
+    P = Powertrain
+    labels = {
+        "Gasoline": [P.Gasoline],
+        "Diesel": [P.Diesel],
+        "Natural Gas": [P.CompressedNaturalGas],
+        "Gasoline Hybrid": [P.GasolineHybrid],
+        "Plug-in Hybrid": [P.GasolinePlugInHybrid35, P.GasolinePlugInHybrid50],
+        "Battery Electric": [
+            P.BatteryElectric150,
+            P.BatteryElectric200,
+            P.BatteryElectric300,
+            P.BatteryElectric400,
+        ],
+        "Hydrogen Fuel Cell": [P.FuelCell400],
+    }
+    joined = multipliers.merge(maintenance, on="vehicle_powertrain")
+    unknown = sorted(set(joined["vehicle_powertrain"]) - set(labels))
+    if unknown or len(joined) != len(multipliers):
+        raise ValueError(f"Burnham maintenance: unknown or unmatched powertrains {unknown}")
+    powertrains = pd.DataFrame(
+        [
+            (p, float(multiplier), float(cost))
+            for label, multiplier, cost in zip(
+                joined["vehicle_powertrain"],
+                joined["powertrain_multiplier"],
+                joined["maintenance_cost($/mi)"],
+            )
+            for p in labels[label]
+        ],
+        columns=["powertrain", "multiplier", "maintenance"],
+    )
+    return (
+        pd.DataFrame(
+            {
+                "age": baseline["year_index"].astype(int).to_numpy(),
+                "value": baseline["baseline_repair_cost($/mi)"].astype(float).to_numpy(),
+                "currency": "USD",
+                "currency_year": year,
+            }
+        ),
+        pd.DataFrame(
+            {
+                "vehicle_class": classes["vehicle_class"].to_numpy(),
+                "multiplier": classes["class_multiplier"].astype(float).to_numpy(),
+            }
+        ),
+        powertrains.assign(currency="USD", currency_year=year),
+    )
+
+
+def get_bean_maintenance(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Medium and heavy-duty maintenance and repair cost model of the ANL BEAN tool
+    (ESD-22/6, cached as `anl_bean_coefficients`): cost per mile = powertrain
+    multiplier × (a × age + b), by vehicle class and powertrain.
+
+    Returns columns `gvwr_class` and `vocation` (BEAN's classes in the terms of
+    `atb_truck_class`: "BoxMedium 4" is class 4 "other", "BoxMedium 6" class 6
+    "other", the drayage and regional day cabs class 8 "regional_haul", the long-haul
+    sleeper class 8 "long_haul", "TransitHeavy 8" class 8 "transit"), `powertrain`
+    (conventional as diesel, "ParHEV" the diesel hybrid, "SeriesPHEV" the diesel
+    plug-in hybrid, "BEV", "FCEV", "FCHEV"; the integrated starter generator is not
+    a powertrain of the model), `a`, `b`, `multiplier`, `currency` and
+    `currency_year` (USD of 2020, as the previous module reviewed it from Islam et
+    al. 2022; the workbook does not say).
+
+    Raises
+    ------
+    ValueError
+        If a class, powertrain or coefficient is unknown, or two BEAN classes that
+        are one class here have different coefficients.
+    """
+    logger.debug("Loading cached ANL BEAN coefficients")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "anl_bean_coefficients"))
+    classes = {
+        "BoxMedium 4": (4, "other"),
+        "BoxMedium 6": (6, "other"),
+        "DrayageDayCab 8": (8, "regional_haul"),
+        "RegionalDayCab 8": (8, "regional_haul"),
+        "LonghaulSleeper 8": (8, "long_haul"),
+        "TransitHeavy 8": (8, "transit"),
+    }
+    P = Powertrain
+    powertrains = {
+        "Conv": P.Diesel,
+        "ParHEV": P.DieselHybrid,
+        "SeriesPHEV": P.DieselPlugInHybrid,
+        "BEV": P.BatteryElectric,
+        "FCEV": P.FuelCell,
+        "FCHEV": P.FuelCellHybrid,
+    }
+    coefficients = {
+        "coefficient_a": "a",
+        "coefficient_b": "b",
+        "maintenance_powertrain_multiplier": "multiplier",
+    }
+    unknown = (
+        set(raw["vehicle_class"]) - set(classes),
+        set(raw["vehicle_powertrain"]) - set(powertrains) - {"ISG"},
+        set(raw["coefficient_key"]) - set(coefficients),
+    )
+    if any(unknown):
+        raise ValueError(f"ANL BEAN: unknown classes, powertrains, coefficients {unknown}")
+    rows = raw.loc[raw["vehicle_powertrain"] != "ISG"]
+    rows = pd.DataFrame(
+        {
+            "gvwr_class": [classes[c][0] for c in rows["vehicle_class"]],
+            "vocation": [classes[c][1] for c in rows["vehicle_class"]],
+            "powertrain": [powertrains[p] for p in rows["vehicle_powertrain"]],
+            "coefficient": [coefficients[k] for k in rows["coefficient_key"]],
+            "value": rows["value"].astype(float).to_numpy(),
+        }
+    )
+    keys = ["gvwr_class", "vocation", "powertrain", "coefficient"]
+    if (rows.groupby(keys)["value"].nunique() > 1).any():
+        raise ValueError("ANL BEAN: day cabs with different coefficients")
+    table = rows.drop_duplicates(keys).pivot(
+        index=["gvwr_class", "vocation", "powertrain"], columns="coefficient", values="value"
+    )
+    return table.reset_index().assign(currency="USD", currency_year=2020)
+
+
 def get_regen_intercity_price(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     """
     Intercity bus purchase cost assumptions of EPRI US-REGEN v2025 (chart 3, cached

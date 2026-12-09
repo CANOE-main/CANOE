@@ -83,10 +83,13 @@ from .loaders import (
     ceud_truck_use,
     get_atb_phev,
     get_atb_vehicles,
+    get_bean_maintenance,
+    get_burnham_ldv_maintenance,
     get_bus_useful_life,
     get_epa_propulsion,
     get_freight_trucking,
     get_gcam_motorcycle_intensity,
+    get_gcam_motorcycle_maintenance,
     get_gcam_motorcycle_price,
     get_ldv_class_weights,
     get_manual_lifetimes,
@@ -150,6 +153,14 @@ from .utilisation import (
     road_capacity_to_activity,
 )
 from .validation import validate_db_against_config
+from .variable_costs import (
+    atb_class_prices,
+    ldv_variable_costs,
+    loads_at,
+    mhdv_variable_costs,
+    motorcycle_variable_costs,
+    variable_cost_notes,
+)
 
 if TYPE_CHECKING:
     from .config import CANOETransportationConfig
@@ -583,6 +594,74 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             ],
             ignore_index=True,
         )
+        base_loads = loads_at(load, base_year)
+        cost_keys = vehicle_parameters.variable_cost
+        burnham = get_burnham_ldv_maintenance(cfg.data_cache_config)
+        bean = get_bean_maintenance(cfg.data_cache_config)
+        motorcycle_maintenance = get_gcam_motorcycle_maintenance(cfg.data_cache_config)
+        motorcycle_distance = road_use.loc[
+            (road_use["series"] == "distance")
+            & (road_use["transport_class"] == TransportClass.Motorcycles)
+            & (road_use["year"] == base_year)
+        ]
+        variable_cost = pd.concat(
+            [
+                ldv_variable_costs(
+                    cost_keys,
+                    atb_class_prices(atb, cfg.atb_cost_trajectory),
+                    ldv_weights,
+                    omega_shares,
+                    burnham,
+                    base_loads,
+                    cfg.existing_periods,
+                    first_period,
+                    model_projection_years,
+                    currency_conversion_factor(
+                        *price_basis(burnham[0]), cfg.model_currency_year, *currency_tables
+                    ),
+                ),
+                mhdv_variable_costs(
+                    cost_keys,
+                    atb_classes,
+                    bean,
+                    heavy_weights,
+                    mhdv_atb_prices_by_class,
+                    price_points(intercity_prices),
+                    base_loads,
+                    cfg.existing_periods,
+                    first_period,
+                    model_projection_years,
+                    (
+                        currency_conversion_factor(
+                            *price_basis(bean), cfg.model_currency_year, *currency_tables
+                        ),
+                        currency_conversion_factor(
+                            *atb_price_basis(atb), cfg.model_currency_year, *currency_tables
+                        ),
+                        currency_conversion_factor(
+                            *price_basis(intercity_prices),
+                            cfg.model_currency_year,
+                            *currency_tables,
+                        ),
+                    ),
+                ),
+                motorcycle_variable_costs(
+                    cost_keys,
+                    price_points(motorcycle_maintenance),
+                    dict(zip(motorcycle_distance["region"], motorcycle_distance["value"])),
+                    base_loads,
+                    cfg.existing_periods,
+                    first_period,
+                    model_projection_years,
+                    currency_conversion_factor(
+                        *price_basis(motorcycle_maintenance),
+                        cfg.model_currency_year,
+                        *currency_tables,
+                    ),
+                ),
+            ],
+            ignore_index=True,
+        )
         # Overwrite the dummy's tables and placeholder notes with the real ones (each
         # card moves its fields here until the dummy is gone)
         vehicle_parameters = replace(
@@ -614,6 +693,12 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             investment_cost=with_rows_replaced(
                 vehicle_parameters.investment_cost, investment_cost, efficiency_keys
             ),
+            variable_cost=with_rows_replaced(
+                vehicle_parameters.variable_cost,
+                variable_cost,
+                [*efficiency_keys, "period"],
+            ),
+            variable_cost_notes=variable_cost_notes() + "; air, rail and marine: " + dummy_notes(),
             investment_cost_notes=investment_cost_notes(rpe is not None)
             + "; air, rail and marine: "
             + dummy_notes(),
