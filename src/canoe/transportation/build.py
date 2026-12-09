@@ -15,8 +15,16 @@ from canoe.common.projections import (
     growth_by_period,
     growth_notes,
 )
+from canoe.common.currency import currency_conversion_factor
+from canoe.common.loaders import get_exchange_and_inflation_tables
 from canoe.common.time_slices import TimeSlice
 
+from .purchase_costs import (
+    investment_cost_notes,
+    ldv_atb_prices,
+    mhdv_prices_by_class,
+    road_investment_costs,
+)
 from .demand import (
     base_year_demands,
     car_growth_by_period,
@@ -522,6 +530,10 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             ldv_efficiency,
             efficiency_keys,
         )
+        ldv_prices = ldv_atb_prices(atb, cfg.atb_cost_trajectory, ldv_weights)
+        mhdv_atb_prices_by_class = mhdv_prices_by_class(
+            atb, cfg.atb_cost_trajectory, truck_weights, cfg.provinces
+        )
         # Overwrite the dummy's tables and placeholder notes with the real ones (each
         # card moves its fields here until the dummy is gone)
         vehicle_parameters = replace(
@@ -550,6 +562,25 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             input_split_notes=phev_input_split_notes(
                 [min(model_projection_years.values()), max(model_projection_years.values())]
             ),
+            investment_cost=with_rows_replaced(
+                vehicle_parameters.investment_cost,
+                road_investment_costs(
+                    vehicle_parameters.investment_cost,
+                    ldv_prices,
+                    mhdv_atb_prices_by_class,
+                    omega_shares,
+                    model_projection_years,
+                    currency_conversion_factor(
+                        "USD", 2022, cfg.model_currency_year,
+                        *get_exchange_and_inflation_tables(),
+                    ),
+                    (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
+                ),
+                efficiency_keys,
+            ),
+            investment_cost_notes=investment_cost_notes(rpe is not None)
+            + "; other road vehicles: "
+            + dummy_notes(),
             lifetime_notes=lifetime_notes(cfg.lifetimes.survival_source),
             survival_curve_notes=survival_curve_notes(cfg.lifetimes.survival_source),
             capacity_to_activity=capacity_to_activity,
