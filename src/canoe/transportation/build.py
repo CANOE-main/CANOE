@@ -87,13 +87,16 @@ from .loaders import (
     get_burnham_ldv_maintenance,
     get_bus_useful_life,
     get_epa_propulsion,
+    get_faa_aircraft_service,
     get_freight_trucking,
     get_gcam_motorcycle_intensity,
     get_gcam_motorcycle_maintenance,
     get_gcam_motorcycle_price,
     get_ldv_class_weights,
     get_manual_lifetimes,
+    get_manual_offroad_capital_costs,
     get_manual_offroad_efficiencies,
+    get_manual_offroad_variable_ratios,
     get_moves_survival_rates,
     get_mto_gvwr_counts,
     get_mto_model_years,
@@ -108,6 +111,12 @@ from .loaders import (
     get_regen_intercity_price,
     get_vehicle_registrations,
     read_ceud_transportation,
+)
+from .offroad_costs import (
+    offroad_investment_cost_notes,
+    offroad_investment_costs,
+    offroad_variable_cost_notes,
+    offroad_variable_costs,
 )
 from .phev import (
     atb_phev_energy,
@@ -561,6 +570,13 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         currency_tables = get_exchange_and_inflation_tables()
         motorcycle_prices = get_gcam_motorcycle_price(cfg.data_cache_config)
         intercity_prices = get_regen_intercity_price(cfg.data_cache_config)
+        offroad_incumbents, offroad_multipliers = get_manual_offroad_capital_costs(
+            cfg.data_cache_config
+        )
+        faa = get_faa_aircraft_service(cfg.data_cache_config)
+        cims_conversion = currency_conversion_factor(
+            *price_basis(offroad_incumbents), cfg.model_currency_year, *currency_tables
+        )
         investment_cost = pd.concat(
             [
                 road_investment_costs(
@@ -590,6 +606,14 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                         cfg.model_currency_year,
                         *currency_tables,
                     ),
+                ),
+                offroad_investment_costs(
+                    vehicle_parameters.investment_cost,
+                    offroad_incumbents,
+                    faa,
+                    offroad_multipliers,
+                    model_projection_years,
+                    cims_conversion,
                 ),
             ],
             ignore_index=True,
@@ -645,6 +669,20 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                         ),
                     ),
                 ),
+                offroad_variable_costs(
+                    cost_keys,
+                    offroad_incumbents,
+                    faa,
+                    offroad_multipliers,
+                    get_manual_offroad_variable_ratios(cfg.data_cache_config),
+                    cfg.existing_periods,
+                    first_period,
+                    model_projection_years,
+                    cims_conversion,
+                    currency_conversion_factor(
+                        *price_basis(faa), cfg.model_currency_year, *currency_tables
+                    ),
+                ),
                 motorcycle_variable_costs(
                     cost_keys,
                     price_points(motorcycle_maintenance),
@@ -698,10 +736,10 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 variable_cost,
                 [*efficiency_keys, "period"],
             ),
-            variable_cost_notes=variable_cost_notes() + "; air, rail and marine: " + dummy_notes(),
+            variable_cost_notes=variable_cost_notes() + "; " + offroad_variable_cost_notes(),
             investment_cost_notes=investment_cost_notes(rpe is not None)
-            + "; air, rail and marine: "
-            + dummy_notes(),
+            + "; "
+            + offroad_investment_cost_notes(),
             lifetime_notes=lifetime_notes(cfg.lifetimes.survival_source),
             survival_curve_notes=survival_curve_notes(cfg.lifetimes.survival_source),
             capacity_to_activity=capacity_to_activity,

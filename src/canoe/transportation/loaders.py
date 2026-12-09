@@ -1391,6 +1391,210 @@ def get_manual_offroad_efficiencies(
     )
 
 
+def get_manual_offroad_capital_costs(
+    cache_config: GoldConnectorConfig,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    The previous module's reviewed table of off-road capital costs
+    (`cost_invest_multipliers.csv`, cached as `transport_manual_cost_invest`): the
+    CIMS (Jaccard et al., 2025) cost of one aircraft, train or ship of the mode's
+    incumbent fuel, the yearly service of one train or ship (CIMS; the aircraft's comes
+    from the FAA, see `get_faa_aircraft_service`), and the cost of the other
+    powertrains relative to the incumbent (EPRI US-REGEN; heavy fuel oil ships at
+    parity with marine diesel ones, a reviewed manual choice).
+
+    Returns two frames. The incumbents have columns `transport_class`, `powertrain`,
+    `unit_cost`, `currency`, `currency_year` and `yearly_service` (thousand
+    passenger-km or tonne-km a vehicle gives in a year; NaN for aircraft). The
+    multipliers have `transport_class`, `powertrain`, `until_year` (the end year of the
+    period the multiplier is for, 2035 or 2050; NaN for every year) and `multiplier`.
+
+    Raises
+    ------
+    ValueError
+        If the table has a category, sub-category, parameter, unit or period unknown
+        here.
+    """
+    CLASSES = {
+        "passenger_air": TransportClass.PassengerAir,
+        "freight_air": TransportClass.FreightAir,
+        "passenger_rail": TransportClass.PassengerRail,
+        "freight_rail": TransportClass.FreightRail,
+        "freight_marine": TransportClass.FreightMarine,
+    }
+    POWERTRAINS = {
+        "jet_fuel": Powertrain.JetFuel,
+        "diesel": Powertrain.Diesel,
+        "mdo": Powertrain.MarineDieselOil,
+        "hfo": Powertrain.HeavyFuelOil,
+        "lng": Powertrain.LiquefiedNaturalGas,
+        "h2": Powertrain.Hydrogen,
+    }
+    SERVICE_UNITS = {"k_pkm", "k_tkm"}
+    MULTIPLIERS = {"diesel_relative_cost_invest", "mdo_relative_cost_invest"}
+    END_YEARS = {"all": float("nan"), "through_2035": 2035.0, "through_2050": 2050.0}
+    logger.debug("Loading cached manual off-road capital costs")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "transport_manual_cost_invest"))
+    costs: dict[tuple[TransportClass, Powertrain], dict[str, object]] = {}
+    multipliers: list[tuple[TransportClass, Powertrain, float, float]] = []
+    for row in raw.itertuples():
+        if (
+            row.category not in CLASSES
+            or row.sub_category not in POWERTRAINS
+            or row.period not in END_YEARS
+        ):
+            raise ValueError(
+                "Manual capital costs: unknown row "
+                + f"{row.category} {row.sub_category} {row.period}"
+            )
+        key = (CLASSES[row.category], POWERTRAINS[row.sub_category])
+        if row.parameter == "service_unit_capex":
+            if row.unit not in ("CAD", "USD"):
+                raise ValueError(f"Manual capital costs: unknown currency {row.unit}")
+            costs.setdefault(key, {}).update(
+                unit_cost=float(row.value),
+                currency=str(row.unit),
+                currency_year=int(row.currency_year),
+            )
+        elif row.parameter == "service_output":
+            if row.unit not in SERVICE_UNITS:
+                raise ValueError(f"Manual capital costs: unknown service unit {row.unit}")
+            costs.setdefault(key, {})["yearly_service"] = float(row.value)
+        elif row.parameter in MULTIPLIERS:
+            multipliers.append((*key, END_YEARS[row.period], float(row.value)))
+        else:
+            raise ValueError(f"Manual capital costs: unknown {row.parameter}")
+    incumbents = pd.DataFrame(
+        [
+            (c, p, v["unit_cost"], v["currency"], v["currency_year"], v.get("yearly_service", float("nan")))
+            for (c, p), v in costs.items()
+        ],
+        columns=[
+            "transport_class",
+            "powertrain",
+            "unit_cost",
+            "currency",
+            "currency_year",
+            "yearly_service",
+        ],
+    )
+    return incumbents, pd.DataFrame(
+        multipliers,
+        columns=["transport_class", "powertrain", "until_year", "multiplier"],
+    )
+
+
+def get_manual_offroad_variable_ratios(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    The previous module's reviewed table of off-road operating to capital cost ratios
+    (`cost_variable_multipliers.csv`, cached as `transport_manual_cost_variable`; Open
+    Energy Outlook, DeCarolis et al.) of rail and marine, one per mode for every
+    powertrain.
+
+    Returns columns `transport_class` and `ratio` (yearly variable cost over
+    investment cost).
+
+    Raises
+    ------
+    ValueError
+        If the table has a category, sub-category or parameter unknown here.
+    """
+    CLASSES = {
+        "passenger_rail": TransportClass.PassengerRail,
+        "freight_rail": TransportClass.FreightRail,
+        "freight_marine": TransportClass.FreightMarine,
+    }
+    logger.debug("Loading cached manual off-road variable cost ratios")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "transport_manual_cost_variable"))
+    unknown = raw.loc[
+        ~raw["category"].isin(list(CLASSES))
+        | (raw["sub_category"] != "all")
+        | (raw["parameter"] != "variable_to_capex_ratio")
+    ]
+    if not unknown.empty:
+        raise ValueError(f"Manual variable cost ratios: unknown rows\n{unknown}")
+    return pd.DataFrame(
+        {
+            "transport_class": pd.Series([CLASSES[c] for c in raw["category"]], dtype=object),
+            "ratio": raw["value"].astype(float).to_numpy(),
+        }
+    )
+
+
+def get_faa_aircraft_service(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    FAA Economic Values for Investment and Regulatory Decisions (2024 report, US
+    Part 121 carriers, year ending June 2023), "All Aircraft" averages of the
+    passenger carriers (Tables 3-6, 3-7 and 4-7) and the all-cargo carriers (Tables
+    3-9, 3-10 and 4-8).
+
+    The cargo capacity is in US short tons, converted here to tonnes; the speed in
+    miles per hour, converted to km/h. The FAA costs are in 2023 US dollars (Section 2
+    of the report; the tables themselves don't say).
+
+    Returns one row per class (passenger and freight aircraft) with columns
+    `transport_class`, `speed` (km per block hour), `daily_hours` (block hours per
+    aircraft-day), `capacity` (seats or tonnes), `load_factor` (fraction),
+    `maintenance` (dollars per block hour), `currency` and `currency_year`.
+
+    Raises
+    ------
+    ValueError
+        If a metric is missing or repeated.
+    """
+    MILE = 1.609344  # km
+    SHORT_TON = 0.90718474  # tonnes
+    # operating group -> class, capacity unit in seats or tonnes
+    GROUPS = {
+        "passenger": (TransportClass.PassengerAir, 1.0),
+        "cargo": (TransportClass.FreightAir, SHORT_TON),
+    }
+    logger.debug("Loading cached FAA aircraft economic values")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "faa_economic_values"))
+    rows = []
+    for group, (transport_class, tonnes) in GROUPS.items():
+        mine = raw.loc[
+            (raw["operating_group"] == group) & (raw["aircraft_category"] == "All Aircraft")
+        ]
+        values = {}
+        for column in (
+            "average_block_speed",
+            "average_daily_utilization",
+            f"{group}_capacity",
+            f"{group}_load_factor",
+            "maintenance",
+        ):
+            found = mine.loc[mine["column"] == column, "value"]
+            if len(found) != 1:
+                raise ValueError(f"FAA {group}: {len(found)} values of {column}")
+            values[column] = float(found.iloc[0])
+        rows.append(
+            (
+                transport_class,
+                values["average_block_speed"] * MILE,
+                values["average_daily_utilization"],
+                values[f"{group}_capacity"] * tonnes,
+                values[f"{group}_load_factor"] / 100,
+                values["maintenance"],
+                "USD",
+                2023,
+            )
+        )
+    return pd.DataFrame(
+        rows,
+        columns=[
+            "transport_class",
+            "speed",
+            "daily_hours",
+            "capacity",
+            "load_factor",
+            "maintenance",
+            "currency",
+            "currency_year",
+        ],
+    )
+
+
 def ceud_truck_use(ceud: pd.DataFrame) -> pd.DataFrame:
     """
     Average distance travelled per vehicle and on-road fuel consumption of medium and
