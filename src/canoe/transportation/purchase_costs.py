@@ -1,15 +1,19 @@
 """
-Investment cost of the new road vehicles with an NREL ATB price: cars, light trucks,
-medium and heavy trucks, and school and transit buses (intercity buses and
-motorcycles have other sources).
+Investment cost of the new road vehicles.
 
-The ATB gives a modelled retail price of each class and powertrain in some years. A
-class of the model takes the mean of the ATB classes that stand for it (the weights
-of its efficiency), a vintage the price of its projection year (linear between ATB
-years), converted to CAD of the model currency year and, if the options give a retail
-price equivalent, divided by it to get the manufacturing cost (see
-`costs.manufacturing_costs`). The model's unit is M$ per thousand vehicles, so
-dollars per vehicle over 1000.
+Cars, light trucks, medium and heavy trucks, and school and transit buses take the
+NREL ATB: a modelled retail price of each class and powertrain in some years. A class
+of the model takes the mean of the ATB classes that stand for it (the weights of its
+efficiency), a vintage the price of its projection year (linear between ATB years),
+converted to CAD of the model currency year and, if the options give a retail price
+equivalent, divided by it to get the manufacturing cost (see
+`costs.manufacturing_costs`).
+
+Motorcycles take the GCAM purchase price and intercity buses the EPRI US-REGEN one,
+the same way but always as they are (the retail price equivalent is the ATB's, as the
+previous module).
+
+The model's unit is M$ per thousand vehicles, so dollars per vehicle over 1000.
 """
 
 import numpy as np
@@ -59,7 +63,7 @@ def ldv_atb_prices(
 
 
 def investment_cost_notes(manufacturing: bool) -> str:
-    """Note of the road investment cost rows with an ATB price."""
+    """Note of the road investment cost rows."""
     return (
         "Cars, light trucks, medium and heavy trucks, school and transit buses: NREL "
         + "ATB 2024 modelled vehicle price (USD 2022) of the vintage's projection "
@@ -70,7 +74,11 @@ def investment_cost_notes(manufacturing: bool) -> str:
             if manufacturing
             else " (retail price)"
         )
-        + "; gasoline and natural gas medium/heavy-duty vehicles take diesel's price"
+        + "; gasoline and natural gas medium/heavy-duty vehicles take diesel's price. "
+        + "Motorcycles: GCAM purchase price (USD 2005); intercity buses: EPRI US-REGEN "
+        + "v2025 purchase cost (USD 2023), gasoline at the combustion (diesel) price, "
+        + "diesel hybrid at diesel times the ATB transit bus hybrid/diesel ratio; both "
+        + "retail, in CAD of the model currency year"
     )
 
 
@@ -231,3 +239,120 @@ def road_investment_costs(
     if retail_price_equivalent is None:
         return retail
     return manufacturing_costs(retail, *retail_price_equivalent)
+
+
+def price_points(prices: pd.DataFrame) -> dict[Powertrain, dict[int, float]]:
+    """The price of each powertrain by year of a GCAM or REGEN price frame (see
+    `loaders.get_gcam_motorcycle_price`, `loaders.get_regen_intercity_price`)."""
+    points: dict[Powertrain, dict[int, float]] = {}
+    for r in prices.itertuples():
+        points.setdefault(r.powertrain, {})[int(r.year)] = float(r.value)
+    return points
+
+
+def price_basis(prices: pd.DataFrame) -> tuple[str, int]:
+    """
+    Currency and year of a GCAM or REGEN price frame.
+
+    Raises
+    ------
+    ValueError
+        If the prices have more than one basis.
+    """
+    basis = set(zip(prices["currency"], prices["currency_year"].astype(int)))
+    if len(basis) != 1:
+        raise ValueError(f"Prices with {len(basis)} currency bases: {basis}")
+    return next(iter(basis))
+
+
+def intercity_price(
+    intercity: dict[Powertrain, dict[int, float]],
+    transit: dict[tuple[Powertrain, int], float],
+    powertrain: Powertrain,
+    year: int,
+) -> float | None:
+    """
+    REGEN price of an intercity bus powertrain in `year` (`price_at`), or None if
+    REGEN has none. REGEN has one combustion price (diesel's), which the gasoline bus
+    takes too; the diesel hybrid is the diesel one times the ATB transit bus hybrid
+    over diesel price (as the previous module).
+
+    params:
+    - intercity: see `price_points`
+    - transit: the ATB transit bus prices of the province (see `mhdv_prices_by_class`)
+
+    Raises
+    ------
+    ValueError
+        If `year` is outside the REGEN or ATB years.
+    """
+    P = Powertrain
+    if powertrain == P.DieselHybrid:
+        diesel = intercity_price(intercity, transit, P.Diesel, year)
+        atb = {
+            q: {y: v for (t, y), v in transit.items() if t == q}
+            for q in (P.Diesel, P.DieselHybrid)
+        }
+        if diesel is None or not all(atb.values()):
+            return None
+        return (
+            diesel
+            * price_at(atb[P.DieselHybrid], year)
+            / price_at(atb[P.Diesel], year)
+        )
+    source = P.Diesel if powertrain == P.Gasoline else powertrain
+    if source not in intercity:
+        return None
+    return price_at(intercity[source], year)
+
+
+def gcam_regen_investment_costs(
+    keys: pd.DataFrame,
+    motorcycle: dict[Powertrain, dict[int, float]],
+    intercity: dict[Powertrain, dict[int, float]],
+    mhdv_prices: dict[tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]],
+    projection_years: dict[int, int],
+    motorcycle_conversion: float,
+    intercity_conversion: float,
+) -> pd.DataFrame:
+    """
+    Investment cost (M$ per thousand vehicles) of the new motorcycles (GCAM) and
+    intercity buses (REGEN, see `intercity_price`): the price of the vintage's
+    projection year (`price_at`) times the source's conversion to CAD of the model
+    currency year, over 1000. No retail price equivalent: the prices stay retail.
+
+    params:
+    - keys: columns `region`, `transport_class`, `powertrain` and `vintage`; the rows
+      of other classes and the existing stock are left out
+    - motorcycle, intercity: see `price_points`
+    - mhdv_prices: see `mhdv_prices_by_class` (the transit buses' ATB prices)
+    - projection_years: calendar year of each model period
+
+    Returns `keys`' kept rows with a `cost` column.
+
+    Raises
+    ------
+    ValueError
+        If a technology has no price, or none in its year.
+    """
+    rows = []
+    for r in keys.itertuples():
+        if r.vintage not in projection_years:
+            continue
+        year = projection_years[r.vintage]
+        c, p = r.transport_class, r.powertrain
+        if c == TransportClass.Motorcycles:
+            price = price_at(motorcycle[p], year) if p in motorcycle else None
+            conversion = motorcycle_conversion
+        elif c == TransportClass.IntercityBuses:
+            transit = mhdv_prices[(r.region, TransportClass.TransitBuses)]
+            price = intercity_price(intercity, transit, p, year)
+            conversion = intercity_conversion
+        else:
+            continue
+        if price is None:
+            raise ValueError(f"No purchase price for {c.value} {p.value}")
+        rows.append((r.region, c, p, r.vintage, price * conversion / 1000))
+    return pd.DataFrame(
+        rows, columns=["region", "transport_class", "powertrain", "vintage", "cost"]
+    )

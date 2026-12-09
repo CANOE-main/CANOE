@@ -87,6 +87,7 @@ from .loaders import (
     get_epa_propulsion,
     get_freight_trucking,
     get_gcam_motorcycle_intensity,
+    get_gcam_motorcycle_price,
     get_ldv_class_weights,
     get_manual_lifetimes,
     get_manual_offroad_efficiencies,
@@ -101,6 +102,7 @@ from .loaders import (
     get_nrcan_phev_ratings,
     get_omega_sales,
     get_regen_intercity_efficiency,
+    get_regen_intercity_price,
     get_vehicle_registrations,
     read_ceud_transportation,
 )
@@ -113,9 +115,12 @@ from .phev import (
 )
 from .phev_splits import phev_input_split_notes, phev_input_splits
 from .purchase_costs import (
+    gcam_regen_investment_costs,
     investment_cost_notes,
     ldv_atb_prices,
     mhdv_prices_by_class,
+    price_basis,
+    price_points,
     road_investment_costs,
 )
 from .stocks import (
@@ -542,6 +547,42 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         mhdv_atb_prices_by_class = mhdv_prices_by_class(
             atb, cfg.atb_cost_trajectory, heavy_weights
         )
+        currency_tables = get_exchange_and_inflation_tables()
+        motorcycle_prices = get_gcam_motorcycle_price(cfg.data_cache_config)
+        intercity_prices = get_regen_intercity_price(cfg.data_cache_config)
+        investment_cost = pd.concat(
+            [
+                road_investment_costs(
+                    vehicle_parameters.investment_cost,
+                    ldv_prices,
+                    mhdv_atb_prices_by_class,
+                    omega_shares,
+                    model_projection_years,
+                    currency_conversion_factor(
+                        *atb_price_basis(atb), cfg.model_currency_year, *currency_tables
+                    ),
+                    (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
+                ),
+                gcam_regen_investment_costs(
+                    vehicle_parameters.investment_cost,
+                    price_points(motorcycle_prices),
+                    price_points(intercity_prices),
+                    mhdv_atb_prices_by_class,
+                    model_projection_years,
+                    currency_conversion_factor(
+                        *price_basis(motorcycle_prices),
+                        cfg.model_currency_year,
+                        *currency_tables,
+                    ),
+                    currency_conversion_factor(
+                        *price_basis(intercity_prices),
+                        cfg.model_currency_year,
+                        *currency_tables,
+                    ),
+                ),
+            ],
+            ignore_index=True,
+        )
         # Overwrite the dummy's tables and placeholder notes with the real ones (each
         # card moves its fields here until the dummy is gone)
         vehicle_parameters = replace(
@@ -571,24 +612,10 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 [min(model_projection_years.values()), max(model_projection_years.values())]
             ),
             investment_cost=with_rows_replaced(
-                vehicle_parameters.investment_cost,
-                road_investment_costs(
-                    vehicle_parameters.investment_cost,
-                    ldv_prices,
-                    mhdv_atb_prices_by_class,
-                    omega_shares,
-                    model_projection_years,
-                    currency_conversion_factor(
-                        *atb_price_basis(atb),
-                        cfg.model_currency_year,
-                        *get_exchange_and_inflation_tables(),
-                    ),
-                    (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
-                ),
-                efficiency_keys,
+                vehicle_parameters.investment_cost, investment_cost, efficiency_keys
             ),
             investment_cost_notes=investment_cost_notes(rpe is not None)
-            + "; other road vehicles: "
+            + "; air, rail and marine: "
             + dummy_notes(),
             lifetime_notes=lifetime_notes(cfg.lifetimes.survival_source),
             survival_curve_notes=survival_curve_notes(cfg.lifetimes.survival_source),

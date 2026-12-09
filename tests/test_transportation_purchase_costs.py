@@ -4,11 +4,14 @@ import pytest
 from canoe.common import CANOEProvince
 from canoe.transportation.loaders import atb_price_basis
 from canoe.transportation.purchase_costs import (
+    gcam_regen_investment_costs,
     investment_cost_notes,
     ldv_atb_prices,
     mhdv_atb_prices,
     mhdv_prices_by_class,
     price_at,
+    price_basis,
+    price_points,
     road_investment_costs,
 )
 from canoe.transportation.technology_catalog import Powertrain as P
@@ -201,3 +204,91 @@ class TestRoadInvestmentCosts:
     def test_notes_say_whether_prices_are_manufacturing_costs(self):
         assert "retail price equivalent" in investment_cost_notes(True)
         assert "(retail price)" in investment_cost_notes(False)
+
+
+def source_prices(rows, currency_year=2023):
+    """GCAM/REGEN price frame from {(powertrain, year): price}."""
+    return pd.DataFrame(
+        [(p, y, v, "USD", currency_year) for (p, y), v in rows.items()],
+        columns=["powertrain", "year", "value", "currency", "currency_year"],
+    )
+
+
+class TestSourcePrices:
+    def test_points_by_powertrain_and_year(self):
+        points = price_points(source_prices({(P.Diesel, 2020): 1.0, (P.Diesel, 2025): 2.0}))
+        assert points == {P.Diesel: {2020: 1.0, 2025: 2.0}}
+
+    def test_basis_of_the_prices(self):
+        assert price_basis(source_prices({(P.Diesel, 2020): 1.0})) == ("USD", 2023)
+
+    def test_more_than_one_basis_is_an_error(self):
+        prices = pd.concat(
+            [
+                source_prices({(P.Diesel, 2020): 1.0}),
+                source_prices({(P.Gasoline, 2020): 1.0}, currency_year=2005),
+            ]
+        )
+        with pytest.raises(ValueError, match="2 currency bases"):
+            price_basis(prices)
+
+
+class TestGcamRegenInvestmentCosts:
+    BUSES, MOTORCYCLES = TransportClass.IntercityBuses, TransportClass.Motorcycles
+    INTERCITY = {
+        P.Diesel: {2020: 500_000.0, 2030: 600_000.0},
+        P.BatteryElectric: {2020: 700_000.0, 2030: 700_000.0},
+    }
+    MOTORCYCLE = {P.Gasoline: {2020: 9_000.0, 2030: 9_000.0}}
+    TRANSIT = {
+        (ON, TransportClass.TransitBuses): {
+            (P.Diesel, 2025): 100.0,
+            (P.Diesel, 2030): 200.0,
+            (P.DieselHybrid, 2025): 150.0,
+            (P.DieselHybrid, 2030): 200.0,
+        }
+    }
+
+    def run(self, keys, years=None):
+        frame = pd.DataFrame(
+            [(ON, c, p, v) for c, p, v in keys],
+            columns=["region", "transport_class", "powertrain", "vintage"],
+        )
+        return gcam_regen_investment_costs(
+            frame, self.MOTORCYCLE, self.INTERCITY, self.TRANSIT,
+            years or {2025: 2025, 2030: 2030}, 2.0, 1.25,
+        )
+
+    def test_each_source_takes_its_own_conversion(self):
+        out = self.run([(self.MOTORCYCLES, P.Gasoline, 2025), (self.BUSES, P.Diesel, 2025)])
+        assert out["cost"].tolist() == pytest.approx(
+            [9_000 * 2.0 / 1000, 550_000 * 1.25 / 1000]
+        )
+
+    def test_gasoline_intercity_bus_takes_the_combustion_price(self):
+        out = self.run([(self.BUSES, P.Gasoline, 2030), (self.BUSES, P.Diesel, 2030)])
+        assert out["cost"].iloc[0] == out["cost"].iloc[1]
+
+    def test_hybrid_is_diesel_times_the_atb_transit_ratio(self):
+        out = self.run([(self.BUSES, P.DieselHybrid, 2025)])
+        assert out["cost"].iloc[0] == pytest.approx(550_000 * 1.5 * 1.25 / 1000)
+
+    def test_existing_vintages_and_other_classes_are_left_out(self):
+        out = self.run(
+            [
+                (self.BUSES, P.Diesel, 2020),
+                (TransportClass.Cars, P.Gasoline, 2025),
+                (self.BUSES, P.BatteryElectric, 2025),
+            ]
+        )
+        assert out["powertrain"].tolist() == [P.BatteryElectric]
+
+    def test_powertrain_without_a_price_is_an_error(self):
+        with pytest.raises(ValueError, match="motorcycles BEV"):
+            self.run([(self.MOTORCYCLES, P.BatteryElectric, 2025)])
+        with pytest.raises(ValueError, match="intercity buses FCEV"):
+            self.run([(self.BUSES, P.FuelCell, 2025)])
+
+    def test_year_outside_the_source_years_is_an_error(self):
+        with pytest.raises(ValueError, match="2035"):
+            self.run([(self.BUSES, P.Diesel, 2030)], years={2030: 2035})

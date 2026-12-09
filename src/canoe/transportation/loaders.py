@@ -947,6 +947,103 @@ def get_gcam_motorcycle_intensity(cache_config: GoldConnectorConfig) -> pd.DataF
     )
 
 
+def get_gcam_motorcycle_price(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Purchase price of a motorcycle over 250 cc in Canada, from the JGCRI GCAM
+    transportation data (UCD "Capital costs (purchase)", cached as
+    `gcam_ucd_transport`), by technology and year (2005 to 2100, every five years).
+    GCAM's other capital costs (infrastructure, other) are not part of the price.
+
+    Returns columns `powertrain` (gasoline for GCAM's "Liquids", battery-electric for
+    "BEV"), `year`, `value` (per vehicle), `currency` and `currency_year` (USD of
+    2005: GCAM labels the costs "2005$", its US dollars of 2005).
+
+    Raises
+    ------
+    ValueError
+        If the technologies are not "Liquids" and "BEV", or the unit is not 2005$/veh.
+    """
+    logger.debug("Loading cached GCAM UCD transportation data")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "gcam_ucd_transport"))
+    rows = raw.loc[
+        (raw["UCD_region"] == "Canada")
+        & (raw["mode"] == "LDV_2W")
+        & (raw["size.class"] == "Motorcycle (>250cc)")
+        & (raw["variable"] == "Capital costs (purchase)")
+        & raw["value"].notna()
+    ]
+    if set(rows["UCD_technology"]) != {"Liquids", "BEV"} or set(rows["unit"]) != {
+        "2005$/veh"
+    }:
+        raise ValueError(
+            f"GCAM motorcycle purchase price: technologies {set(rows['UCD_technology'])}, "
+            + f"units {set(rows['unit'])}"
+        )
+    powertrains = {"Liquids": Powertrain.Gasoline, "BEV": Powertrain.BatteryElectric}
+    return pd.DataFrame(
+        {
+            "powertrain": pd.Series(
+                [powertrains[t] for t in rows["UCD_technology"]], dtype=object
+            ),
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].astype(float).to_numpy(),
+            "currency": "USD",
+            "currency_year": 2005,
+        }
+    )
+
+
+def get_regen_intercity_price(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Intercity bus purchase cost assumptions of EPRI US-REGEN v2025 (chart 3, cached
+    as `epri_regen`) by REGEN technology and year (2020 to 2050). REGEN has one
+    internal combustion price ("icev"), returned as diesel's.
+
+    Returns columns `powertrain` (diesel for REGEN's "icev", natural gas "cngv",
+    battery-electric "bev", fuel cell "hfcv"), `year`, `value` (per vehicle),
+    `currency` and `currency_year` (USD of 2023: the chart says only "$"; 2023 is the
+    dollar year REGEN v2025 states for its generation costs, as the previous module
+    reviewed it).
+
+    Raises
+    ------
+    ValueError
+        If the chart has no intercity bus rows, the unit is not "$" or a technology
+        key is unknown.
+    """
+    logger.debug("Loading cached EPRI US-REGEN charts")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "epri_regen"))
+    rows = raw.loc[
+        (raw["chart_id"] == "chart3")
+        & (raw["measure_key"] == "bus_int")
+        & raw["value"].notna()
+    ]
+    if rows.empty or set(rows["unit"]) != {"$"}:
+        raise ValueError(
+            f"REGEN chart 3 intercity bus: {len(rows)} rows, units {set(rows['unit'])}"
+        )
+    powertrains = {
+        "icev": Powertrain.Diesel,
+        "cngv": Powertrain.CompressedNaturalGas,
+        "bev": Powertrain.BatteryElectric,
+        "hfcv": Powertrain.FuelCell,
+    }
+    unknown = sorted(set(rows["technology_key"]) - set(powertrains))
+    if unknown:
+        raise ValueError(f"REGEN chart 3 intercity bus: unknown technologies {unknown}")
+    return pd.DataFrame(
+        {
+            "powertrain": pd.Series(
+                [powertrains[t] for t in rows["technology_key"]], dtype=object
+            ),
+            "year": rows["year"].astype(int).to_numpy(),
+            "value": rows["value"].astype(float).to_numpy(),
+            "currency": "USD",
+            "currency_year": 2023,
+        }
+    )
+
+
 def get_regen_intercity_efficiency(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     """
     Intercity bus efficiency assumptions of EPRI US-REGEN v2025 (chart 4, cached as
