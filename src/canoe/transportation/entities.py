@@ -21,6 +21,7 @@ from canoe_schema.v4_0 import CommodityTypeCode, OperatorCode
 from canoe.canoe_objects.array_types import (
     RegionalValuesArray,
     RegionPeriodArray,
+    RegionSeasonArray,
     RegionSeasonTodArray,
     RegionVintageAgeArray,
     RegionVintageArray,
@@ -477,6 +478,10 @@ class InfrastructureParameters:
     capacity_factor : pd.DataFrame
         By infrastructure, columns `operator` (`OperatorCode`) and `factor` (0-1):
         limits of the annual capacity factor, the same for every vintage.
+    seasonal_capacity_factor : pd.DataFrame
+        By infrastructure, columns `region`, `season`, `operator` and `factor` (0-1):
+        limits of the capacity factor over a season (a day), all vintages together
+        (the light-duty chargers' floors, see `infrastructure.charging_seasonal_floors`).
     charging_profile : pd.DataFrame or None
         Columns `region`, `season`, `tod` and `factor` (0-1): the hourly capacity
         factor of the infrastructure that is not annual (light-duty chargers), the
@@ -497,6 +502,7 @@ class InfrastructureParameters:
     lifetime: pd.DataFrame
     capacity_to_activity: pd.DataFrame
     capacity_factor: pd.DataFrame
+    seasonal_capacity_factor: pd.DataFrame
     charging_profile: pd.DataFrame | None
     investment_cost: pd.DataFrame
     fixed_cost: pd.DataFrame
@@ -534,8 +540,8 @@ def build_infrastructure_technology(
     The charger or H2 station technology `technology`: from the sector's
     electricity or hydrogen to the commodity the vehicles take (see
     `Infrastructure`), with limited capacity, a lifetime and annual capacity factor
-    limits. Annual but for the light-duty chargers, which follow the charging
-    profile, if any.
+    limits (the light-duty chargers' seasonal ones). Annual but for the light-duty
+    chargers, which follow the charging profile, if any.
 
     An existing technology has the existing vintages, can retire early and is
     written in the regions where it has existing capacity; a new technology has the
@@ -588,6 +594,10 @@ def build_infrastructure_technology(
     capacity_factor = rows_in_regions(
         rows_of_infrastructure(parameters.capacity_factor, infrastructure), regions
     )
+    seasonal_factor = rows_in_regions(
+        rows_of_infrastructure(parameters.seasonal_capacity_factor, infrastructure),
+        regions,
+    )
     fixed_cost = rows_in_regions(
         rows_in_vintages(
             rows_of_infrastructure(parameters.fixed_cost, infrastructure), vintages
@@ -621,8 +631,8 @@ def build_infrastructure_technology(
             sector=CANOESector.Transportation,
         )
         .set_annual(infrastructure.is_annual())
-        # Existing chargers can retire early: their annual capacity factor limits
-        # force them to deliver (they can't sit idle), so without retirement a fleet
+        # Existing chargers can retire early: their capacity factor limits (annual,
+        # or seasonal for the light-duty ones) force them to deliver (they can't sit idle), so without retirement a fleet
         # charging less than the existing chargers must deliver has no solution.
         # Only the existing technologies: they take no investment, so retirement
         # doesn't make building chargers look cheaper.
@@ -659,6 +669,17 @@ def build_infrastructure_technology(
                 in_vintages_of(factors, efficiency),
                 dims=["region", "vintage"],
                 value_col="factor",
+            ),
+            operator=operator,
+            notes=parameters.capacity_factor_notes,
+        )
+    for operator in OperatorCode:
+        floors = seasonal_factor.loc[seasonal_factor["operator"].isin([operator])]
+        if floors.empty:
+            continue
+        entity = entity.with_limit_seasonal_capacity_factor(
+            RegionSeasonArray(regions, sorted(set(floors["season"]))).fill_from_df(
+                floors, dims=["region", "season"], value_col="factor"
             ),
             operator=operator,
             notes=parameters.capacity_factor_notes,

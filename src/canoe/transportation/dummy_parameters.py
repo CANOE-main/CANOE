@@ -10,13 +10,18 @@ each demand in the first model period, and the chargers' forced output is small.
 """
 
 import pandas as pd
+from canoe_schema.v4_0 import OperatorCode
 
 from canoe.common import CANOEEmission, CANOEFuel, CANOEProvince
 from canoe.common.time_slices import TimeSlice
 
 from .costs import manufacturing_costs
 from .entities import InfrastructureParameters, VehicleParameters
-from .infrastructure import charger_capacity_factors, charging_capacity_factors
+from .infrastructure import (
+    charger_capacity_factors,
+    charging_capacity_factors,
+    charging_seasonal_floors,
+)
 from .technology_catalog import (
     Infrastructure,
     InfrastructureTechnology,
@@ -303,7 +308,8 @@ def dummy_infrastructure_parameters(
     - existing chargers: 0.01 GW in the last existing vintage
     - lifetime 15 years (chargers), 10 (H2 stations)
     - chargers: capacity to activity 31.536 PJ/GW; annual capacity factors of
-      `infrastructure.charger_capacity_factors`
+      `infrastructure.charger_capacity_factors`, and the light-duty chargers' seasonal
+      floors of `infrastructure.charging_seasonal_floors`
     - charging profile: a load 4 times higher overnight (19:00 to 07:00) than
       during the day in every time slice of `time_slices`, scaled to the light-duty
       utilisation (`infrastructure.charging_capacity_factors`); None for no profile
@@ -349,6 +355,11 @@ def dummy_infrastructure_parameters(
             light_duty_utilisation,
         )
     )
+    floors = (
+        pd.DataFrame(columns=["region", "season", "factor"])
+        if profile is None
+        else charging_seasonal_floors(profile, light_duty_charging_flexibility)
+    )
     return InfrastructureParameters(
         efficiency=pd.DataFrame(
             [(r, i, v, 1.0 if is_charger(i) else 0.995) for r, i, v, _ in keys],
@@ -369,9 +380,15 @@ def dummy_infrastructure_parameters(
         capacity_factor=charger_capacity_factors(
             provinces,
             light_duty_utilisation,
-            light_duty_charging_flexibility,
             medium_heavy_duty_utilisation,
             with_profile=profile is not None,
+        ),
+        seasonal_capacity_factor=pd.DataFrame(
+            [
+                (r.region, light_duty, r.season, OperatorCode.GE, r.factor)
+                for r in floors.itertuples()
+            ],
+            columns=["region", "infrastructure", "season", "operator", "factor"],
         ),
         charging_profile=profile,
         investment_cost=pd.DataFrame(

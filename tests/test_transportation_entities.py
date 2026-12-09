@@ -343,7 +343,7 @@ def _dummy_infrastructure_parameters() -> InfrastructureParameters:
     """
     Simple dummy parameters (D7): chargers with an efficiency of 1, 2 GW of existing
     capacity in the last existing vintage, a capacity to activity of 31.536 PJ/GW
-    and an annual capacity factor of 0.2 (light-duty: at least 0.196, with an
+    and an annual capacity factor of 0.2 (light-duty: a seasonal floor of 0.196, with an
     hourly profile of 0.1 and 0.3); H2 stations with an efficiency of 0.995; a
     lifetime of 15 years; an investment cost of 50 and a fixed cost of 2 in every
     period while alive.
@@ -379,14 +379,17 @@ def _dummy_infrastructure_parameters() -> InfrastructureParameters:
         ),
         capacity_factor=pd.DataFrame(
             [
-                (region, Infrastructure.LightDutyChargers, OperatorCode.GE, 0.196)
-                for region in REGIONS
-            ]
-            + [
                 (region, Infrastructure.MediumHeavyDutyChargers, OperatorCode.E, 0.2)
                 for region in REGIONS
             ],
             columns=["region", "infrastructure", "operator", "factor"],
+        ),
+        seasonal_capacity_factor=pd.DataFrame(
+            [
+                (region, Infrastructure.LightDutyChargers, "D001", OperatorCode.GE, 0.196)
+                for region in REGIONS
+            ],
+            columns=["region", "infrastructure", "season", "operator", "factor"],
         ),
         charging_profile=pd.DataFrame(
             [
@@ -795,10 +798,16 @@ class TestInfrastructure:
             + "FROM limit_annual_capacity_factor "
             + "WHERE tech_or_group LIKE '%CHRG%' ORDER BY tech_or_group"
         ).fetchall() == [
-            ("T_LDV_CHRG-EXS", "ge", 0.196),
-            ("T_LDV_CHRG-NEW", "ge", 0.196),
             ("T_MHDV_CHRG-EXS", "e", 0.2),
             ("T_MHDV_CHRG-NEW", "e", 0.2),
+        ]
+        assert db.execute(
+            "SELECT tech_or_group, region, season, operator, factor "
+            + "FROM limit_seasonal_capacity_factor WHERE region = 'ON' "
+            + "ORDER BY tech_or_group"
+        ).fetchall() == [
+            ("T_LDV_CHRG-EXS", "ON", "D001", "ge", 0.196),
+            ("T_LDV_CHRG-NEW", "ON", "D001", "ge", 0.196),
         ]
 
     def test_light_duty_chargers_follow_the_profile(self, db: sqlite3.Connection):

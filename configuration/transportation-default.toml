@@ -78,8 +78,8 @@ medium_heavy_duty_evs_per_port = 1.5
 charging_profile = "nhts"
 # Annual utilisation: energy delivered in a year / energy at full power all year
 light_duty_utilisation = 0.2          # exact without a profile; with one, the profile's mean
-# With a profile: share of the year's light-duty charging that may move away from
-# it (0 = charging exactly on the profile)
+# With a profile: share of each day's light-duty charging that may be left
+# undelivered (0 = charging exactly on the profile)
 light_duty_charging_flexibility = 0.02
 medium_heavy_duty_utilisation = 0.3   # exact (Dunsky 2024, Table 19)
 

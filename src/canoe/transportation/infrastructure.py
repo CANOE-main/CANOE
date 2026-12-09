@@ -13,45 +13,32 @@ from .technology_catalog import Infrastructure
 def charger_capacity_factors(
     provinces: list[CANOEProvince],
     light_duty_utilisation: float,
-    light_duty_charging_flexibility: float,
     medium_heavy_duty_utilisation: float,
     with_profile: bool,
 ) -> pd.DataFrame:
     """
     Annual capacity factor limits of the chargers (options `[chargers]`): exactly
     the medium/heavy-duty utilisation; for the light-duty chargers, exactly their
-    utilisation without a charging profile, and at least `1 - flexibility` of it
-    with one.
-
-    How the profile pins charging: the profile caps every hour and has the
-    utilisation as its mean (see `charging_capacity_factors`). A floor equal to that
-    mean leaves no hour below its cap, so charging follows the profile exactly; a
-    floor `flexibility` below it lets the model leave that share of the profile's
-    energy unused in the hours it chooses and charge it in others. The floor only
-    means this while the profile's mean over the modelled time slices stays the
-    utilisation, which the representative periods step preserves for every
-    technology with an annual capacity factor limit.
+    utilisation without a charging profile. With one they have no annual limit: the
+    profile pins their charging day by day through seasonal limits instead (see
+    `charging_seasonal_floors`).
 
     Returns columns `region`, `infrastructure`, `operator` and `factor`, the
     `capacity_factor` frame of `InfrastructureParameters`.
 
-    >>> factors = charger_capacity_factors([CANOEProvince.ONTARIO], 0.2, 0.02, 0.2, True)
-    >>> [(row.operator.value, round(row.factor, 3)) for row in factors.itertuples()]
-    [('ge', 0.196), ('e', 0.2)]
+    >>> factors = charger_capacity_factors([CANOEProvince.ONTARIO], 0.2, 0.3, False)
+    >>> [(row.infrastructure.value, row.operator.value, row.factor) for row in factors.itertuples()]
+    [('LDV_CHRG', 'e', 0.2), ('MHDV_CHRG', 'e', 0.3)]
+    >>> len(charger_capacity_factors([CANOEProvince.ONTARIO], 0.2, 0.3, True))
+    1
     """
-    light_duty = (
-        (
-            OperatorCode.GE,
-            (1 - light_duty_charging_flexibility) * light_duty_utilisation,
-        )
-        if with_profile
-        else (OperatorCode.E, light_duty_utilisation)
-    )
+    light_duty = [] if with_profile else [(OperatorCode.E, light_duty_utilisation)]
     return pd.DataFrame(
         [
             *(
-                (region, Infrastructure.LightDutyChargers, *light_duty)
+                (region, Infrastructure.LightDutyChargers, *limit)
                 for region in provinces
+                for limit in light_duty
             ),
             *(
                 (
@@ -64,6 +51,47 @@ def charger_capacity_factors(
             ),
         ],
         columns=["region", "infrastructure", "operator", "factor"],
+    )
+
+
+def charging_seasonal_floors(
+    profile: pd.DataFrame, light_duty_charging_flexibility: float
+) -> pd.DataFrame:
+    """
+    Seasonal capacity factor floors of the light-duty chargers: `1 - flexibility`
+    times the mean of the charging profile over each season (day), a floor of the
+    `ge` operator of `limit_seasonal_capacity_factor`.
+
+    How the profile pins charging: the profile caps every time slice (`profile` is
+    their capacity factor) and a day's caps add up to its mean, so a floor equal to
+    that mean leaves no slice below its cap and charging follows the profile exactly.
+    A floor `flexibility` below it lets the model leave that share of the day's
+    profile energy unused, in the slices it chooses; it can't charge more than the
+    profile anywhere.
+
+    Why seasonal and not annual: a day's own mean doesn't depend on which days the
+    representative periods keep or how they are weighted, as the annual mean does,
+    and each day, not just the year, has to deliver its share. Seasons are single
+    days, and the time of day slices have the same duration (hourly), so the mean
+    is the plain mean of the slices.
+
+    params:
+    - profile: see `charging_capacity_factors`
+
+    Returns columns `region`, `season` and `factor`.
+
+    >>> profile = pd.DataFrame({
+    ...     "region": [CANOEProvince.ONTARIO] * 4, "season": ["D001"] * 2 + ["D002"] * 2,
+    ...     "tod": ["H01", "H02"] * 2, "factor": [0.1, 0.3, 0.2, 0.2],
+    ... })
+    >>> charging_seasonal_floors(profile, 0.1)["factor"].round(6).tolist()
+    [0.18, 0.18]
+    """
+    floors = profile.groupby(["region", "season"], sort=False)["factor"].mean()
+    return (
+        ((1 - light_duty_charging_flexibility) * floors)
+        .reset_index()
+        .reset_index(drop=True)
     )
 
 

@@ -18,6 +18,7 @@ from canoe.transportation.demand import (
 )
 from canoe.transportation.infrastructure import (
     charger_capacity_factors,
+    charging_seasonal_floors,
     charging_capacity_factors,
 )
 from canoe.transportation.lifetimes import bus_lifetimes, vehicle_lifetimes
@@ -693,7 +694,7 @@ class TestFixedLifetimeStock:
 
 class TestChargers:
     def test_exact_utilisation_without_a_profile(self):
-        factors = charger_capacity_factors([ON], 0.25, 0.02, 0.3, with_profile=False)
+        factors = charger_capacity_factors([ON], 0.25, 0.3, with_profile=False)
         assert [
             (row.infrastructure, row.operator, row.factor)
             for row in factors.itertuples()
@@ -702,13 +703,37 @@ class TestChargers:
             (Infrastructure.MediumHeavyDutyChargers, OperatorCode.E, 0.3),
         ]
 
-    def test_no_flexibility_floors_at_the_profile_mean(self):
-        # Floor = the profile's mean: every hour has to charge at its cap
-        factors = charger_capacity_factors([ON], 0.25, 0.0, 0.3, with_profile=True)
-        light_duty = factors.loc[
-            factors["infrastructure"] == Infrastructure.LightDutyChargers
-        ].iloc[0]
-        assert (light_duty["operator"], light_duty["factor"]) == (OperatorCode.GE, 0.25)
+    def test_light_duty_chargers_have_no_annual_limit_with_a_profile(self):
+        factors = charger_capacity_factors([ON], 0.25, 0.3, with_profile=True)
+        assert factors["infrastructure"].tolist() == [
+            Infrastructure.MediumHeavyDutyChargers
+        ]
+
+    def profile(self):
+        return pd.DataFrame(
+            {
+                "region": [ON] * 4,
+                "season": ["D001", "D001", "D002", "D002"],
+                "tod": ["H01", "H02"] * 2,
+                "factor": [0.1, 0.3, 0.4, 0.4],
+            }
+        )
+
+    def test_no_flexibility_floors_each_day_at_its_profile_mean(self):
+        floors = charging_seasonal_floors(self.profile(), 0.0)
+        assert floors["season"].tolist() == ["D001", "D002"]
+        assert floors["factor"].tolist() == pytest.approx([0.2, 0.4])
+
+    def test_flexibility_lowers_every_floor(self):
+        floors = charging_seasonal_floors(self.profile(), 0.1)
+        assert floors["factor"].tolist() == pytest.approx([0.18, 0.36])
+
+    def test_a_days_floor_does_not_depend_on_the_other_days(self):
+        # Keeping only the second day leaves its floor as it was
+        kept = self.profile().loc[lambda p: p["season"] == "D002"]
+        assert charging_seasonal_floors(kept, 0.1)["factor"].tolist() == pytest.approx(
+            [0.36]
+        )
 
     def test_profile_peak_above_capacity(self):
         load = pd.DataFrame(

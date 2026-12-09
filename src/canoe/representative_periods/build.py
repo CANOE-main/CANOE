@@ -25,7 +25,6 @@ from canoe.representative_periods.config import RepresentativePeriodsConfig
 from canoe.representative_periods.diagnostics import ClusteringDiagnostics
 from canoe.representative_periods.mapping import RepresentativeSeasonMapping
 from canoe.representative_periods.reduction import (
-    preserve_capacity_factor_means,
     representative_seasons,
     reweight_demand_distribution,
     sequential_seasons,
@@ -173,38 +172,12 @@ def _reduce_v4(
         + f"{len(dsd)} distribution rows of the representatives"
     )
 
-    # Hourly capacity factors of the technologies with an annual capacity factor
-    # limit (named, or members of a named group), every season: their annual mean
-    # is kept (see `preserve_capacity_factor_means`)
-    limited = (
-        "SELECT tech_or_group FROM limit_annual_capacity_factor "
-        + "UNION SELECT m.tech FROM tech_group_member m "
-        + "JOIN limit_annual_capacity_factor l ON l.tech_or_group = m.group_name"
-    )
-    tech_factors = pd.read_sql_query(
-        "SELECT region, season, tod, tech, factor FROM capacity_factor_tech "
-        + f"WHERE tech IN ({limited})",
-        conn,
-    )
-    process_factors = pd.read_sql_query(
-        "SELECT region, season, tod, tech, vintage, factor FROM capacity_factor_process "
-        + f"WHERE tech IN ({limited})",
-        conn,
-    )
-    hours = pd.read_sql_query("SELECT tod, hours FROM time_of_day", conn)
-
     # Compute (the same in every version)
     # -------
     kept = representative_seasons(mapping, seasons)
     sequence = sequential_seasons(mapping, seasons)
     new_dsd, demand_scale = reweight_demand_distribution(
         dsd, kept, config.dsd_threshold
-    )
-    new_tech_factors = preserve_capacity_factor_means(
-        tech_factors, ["region", "tech"], seasons, kept, hours
-    )
-    new_process_factors = preserve_capacity_factor_means(
-        process_factors, ["region", "tech", "vintage"], seasons, kept, hours
     )
 
     # Write
@@ -283,25 +256,9 @@ def _reduce_v4(
                 index=False, name=None
             ),
         )
-    conn.executemany(
-        "UPDATE capacity_factor_tech SET factor = ? WHERE region = ? AND season = ? "
-        + "AND tod = ? AND tech = ?",
-        new_tech_factors[["factor", "region", "season", "tod", "tech"]]
-        .astype(object)
-        .itertuples(index=False, name=None),
-    )
-    conn.executemany(
-        "UPDATE capacity_factor_process SET factor = ? WHERE region = ? AND season = ? "
-        + "AND tod = ? AND tech = ? AND vintage = ?",
-        new_process_factors[["factor", "region", "season", "tod", "tech", "vintage"]]
-        .astype(object)
-        .itertuples(index=False, name=None),
-    )
     logger.debug(
         f"Kept {len(kept)} seasons in {len(sequence)} sequential runs; "
-        + f"reweighted {len(new_dsd)} distribution rows of {len(demand_scale)} demands; "
-        + f"kept the annual mean of {len(new_tech_factors) + len(new_process_factors)} "
-        + "capacity factors with an annual capacity factor limit"
+        + f"reweighted {len(new_dsd)} distribution rows of {len(demand_scale)} demands"
     )
 
     # Check
