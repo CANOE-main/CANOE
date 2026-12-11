@@ -13,7 +13,6 @@ from canoe.common.periods import (
     horizon_length,
     projection_year_by_period,
 )
-from canoe.common.projections import CERScenario
 
 from .energy_mix import (
     SmallShareStrategy,
@@ -22,7 +21,7 @@ from .energy_mix import (
     round_energy_use,
 )
 from .entities import build_cef_demand, build_cef_technology
-from .loaders import get_cef_end_use_demand
+from .loaders import CEFScenario, cef_scenario_code, get_cef_end_use_demand
 from .validation import validate_db_against_config
 
 if TYPE_CHECKING:
@@ -37,7 +36,7 @@ def build_cef(cfg: "CANOECEFConfig") -> CANOEModuleOutput:
     Units hard-coded to PJ because that is the unit of the data.
     """
     logger.info(
-        f"Running CEF {cfg.sector} ({cfg.scenario.value}) on {cfg.database_file}...\n"
+        f"Running CEF {cfg.sector} ({cfg.scenario}) on {cfg.database_file}...\n"
     )
     if cfg.sector == CANOESector.Industry:
         logger.warning(
@@ -47,7 +46,7 @@ def build_cef(cfg: "CANOECEFConfig") -> CANOEModuleOutput:
 
     sector_data_id = DatasetIdentifier(
         sector=cfg.sector,
-        code_description=cfg.scenario.get_dataset_code_description(),
+        code_description=cef_scenario_code(cfg.scenario),
         version=cfg.data_version,
     )
     logger.debug(f"CEF {cfg.sector} data set: {sector_data_id.get_dataset_code()}")
@@ -60,7 +59,7 @@ def build_cef(cfg: "CANOECEFConfig") -> CANOEModuleOutput:
         # CER Canada's Energy Future: end-use energy demand (PJ) by province, year and
         # fuel, rounded to 0.01 PJ like the previous module
         energy = get_cef_end_use_demand(
-            cfg.data_cache_config, cfg.scenario.value, cfg.sector
+            cfg.data_cache_config, cfg.scenario, cfg.sector
         )
         energy = energy.loc[energy["region"].isin(cfg.provinces)]
         energy = round_energy_use(energy)
@@ -125,12 +124,12 @@ def build_cef(cfg: "CANOECEFConfig") -> CANOEModuleOutput:
     )
 
 
-def _source(scenario: CERScenario) -> str:
-    return f"CER Canada's Energy Future 2023, end-use demand ({scenario.value})"
+def _source(scenario: CEFScenario) -> str:
+    return f"CER Canada's Energy Future 2023, end-use demand ({scenario})"
 
 
 def _demand_notes(
-    scenario: CERScenario, sector: CANOESector, projection_years: dict[int, int]
+    scenario: CEFScenario, sector: CANOESector, projection_years: dict[int, int]
 ) -> str:
     years = sorted(set(projection_years.values()))
     return (
@@ -141,7 +140,7 @@ def _demand_notes(
 
 
 def _split_notes(
-    scenario: CERScenario, threshold: float, strategy: SmallShareStrategy
+    scenario: CEFScenario, threshold: float, strategy: SmallShareStrategy
 ) -> str:
     small = {
         SmallShareStrategy.ZeroSmallShares: "set to zero and supplied by the others",

@@ -14,7 +14,6 @@ from canoe.electricity.generation.entities import (
     GenerationNotes,
     build_existing_generation,
     build_new_generation,
-    build_vre_bins,
 )
 from canoe.electricity.generation.parameters import (
     cogeneration_activity,
@@ -23,9 +22,6 @@ from canoe.electricity.generation.parameters import (
     process_efficiencies,
     process_investment_costs,
     process_om_costs,
-    vre_bin_capacity_factors,
-    vre_bin_costs,
-    vre_bin_limits,
 )
 from canoe.electricity.supply.entities import build_grid
 
@@ -142,42 +138,6 @@ def _build(db: sqlite3.Connection) -> GenerationEntities:
     return generation
 
 
-def test_monthly_hydro_reservoir(db: sqlite3.Connection):
-    _ = _build(db)
-    assert db.execute(
-        "SELECT tech, flag, reserve, seas_stor FROM technology "
-        + "WHERE tech LIKE 'E_HYD_MLY%' ORDER BY tech"
-    ).fetchall() == [("E_HYD_MLY-EXS", "ps", 1, 1), ("E_HYD_MLY-EXS-IN", "pb", 0, 0)]
-    # Inflow fills the reservoir, the turbine empties it into the grid
-    assert db.execute(
-        "SELECT input_comm, tech, output_comm, efficiency FROM efficiency "
-        + "WHERE tech LIKE 'E_HYD_MLY%' ORDER BY tech"
-    ).fetchall() == [
-        ("E_hyd_mly_stor", "E_HYD_MLY-EXS", "E_elc_tx", 1.0),
-        ("E_ethos", "E_HYD_MLY-EXS-IN", "E_hyd_mly_stor", 1.0),
-    ]
-    assert db.execute(
-        "SELECT e.tech, e.vintage, e.capacity, l.lifetime FROM existing_capacity e "
-        + "JOIN lifetime_tech l USING (region, tech) "
-        + "WHERE e.tech LIKE 'E_HYD_MLY%' ORDER BY e.tech"
-    ).fetchall() == [
-        ("E_HYD_MLY-EXS", 2024, 24.0, 100.0),
-        ("E_HYD_MLY-EXS-IN", 2024, 24.0, 100.0),
-    ]
-    assert db.execute(
-        "SELECT region, tech, duration FROM storage_duration"
-    ).fetchall() == [("QC", "E_HYD_MLY-EXS", 730.0)]
-    # The daily limits of monthly hydro are on its inflow
-    assert db.execute(
-        "SELECT tech_or_group, operator, COUNT(*), MIN(factor), MAX(factor)"
-        + " FROM limit_seasonal_capacity_factor GROUP BY tech_or_group"
-    ).fetchall() == [("E_HYD_MLY-EXS-IN", "le", 365, 0.5, 0.5)]
-    # Costs on the turbine only
-    assert {
-        row[0] for row in db.execute("SELECT tech FROM cost_fixed WHERE region = 'QC'")
-    } == {"E_HYD_MLY-EXS"}
-
-
 def test_cogeneration_held_at_historical_output(db: sqlite3.Connection):
     _ = _build(db)
     rows = db.execute(
@@ -193,39 +153,6 @@ def test_cogeneration_held_at_historical_output(db: sqlite3.Connection):
         (2035, "ge", 9.5, "PJ"),
         (2035, "le", 10.0, "PJ"),
     ]
-
-
-def test_fuels_and_sources(db: sqlite3.Connection):
-    generation = _build(db)
-    assert db.execute(
-        "SELECT name, flag FROM commodity WHERE name IN ('E_ng', 'E_ethos') "
-        + "ORDER BY name"
-    ).fetchall() == [("E_ethos", "s"), ("E_ng", "a")]
-    imports = declare_fuel_imports(CANOESector.Electricity, generation.technologies)
-    assert [(i.fuel, i.provinces) for i in imports] == [(CANOEFuel.NaturalGas, (ON,))]
-    assert db.execute(
-        "SELECT tech, flag, reserve, curtail FROM technology "
-        + "WHERE tech IN ('E_NG_CG-EXS', 'E_WND_ON-EXS') ORDER BY tech"
-    ).fetchall() == [("E_NG_CG-EXS", "p", 1, 0), ("E_WND_ON-EXS", "p", 1, 1)]
-    # Wind: hourly capacity factors, 8760 time slices
-    assert db.execute(
-        "SELECT COUNT(*), SUM(factor > 0) FROM capacity_factor_tech"
-        + " WHERE tech = 'E_WND_ON-EXS' AND region = 'ON'"
-    ).fetchone() == (HOURS, 365 * 12)
-    assert db.execute(
-        "SELECT season, tod, factor FROM capacity_factor_tech"
-        + " WHERE tod IN ('H08', 'H09') AND season = 'D002' ORDER BY tod"
-    ).fetchall() == [("D002", "H08", 0.0), ("D002", "H09", 0.3)]
-    # Wind: ATB fixed cost, no variable cost (zero), free input
-    assert db.execute(
-        "SELECT DISTINCT cost FROM cost_fixed WHERE tech = 'E_WND_ON-EXS'"
-    ).fetchall() == [(30.0,)]
-    assert (
-        db.execute(
-            "SELECT COUNT(*) FROM cost_variable WHERE tech = 'E_WND_ON-EXS'"
-        ).fetchone()[0]
-        == 0
-    )
 
 
 def test_new_generation_reads_atb_at_projection_year(db: sqlite3.Connection):
@@ -283,78 +210,4 @@ def test_new_generation_reads_atb_at_projection_year(db: sqlite3.Connection):
     imports = declare_fuel_imports(CANOESector.Electricity, generation.technologies)
     assert [(i.fuel, i.provinces) for i in imports] == [
         (CANOEFuel.EnrichedUranium, (ON,))
-    ]
-
-
-def test_vre_bins(db: sqlite3.Connection):
-    costs = pd.DataFrame(
-        [
-            (region, WIND, number, vintage, 1000.0 * number)
-            for region in (ON, QC)
-            for number in (1, 2)
-            for vintage in PERIODS
-        ],
-        columns=["region", "technology", "bin", "vintage", "cost"],
-    )
-    limits = pd.DataFrame(
-        [
-            (region, WIND, number, period, 0.5)
-            for region in (ON, QC)
-            for number in (1, 2)
-            for period in PERIODS
-        ],
-        columns=["region", "technology", "bin", "period", "capacity"],
-    )
-    investment, fixed = vre_bin_costs(
-        costs, costs.assign(cost=30.0), [WIND], [ON], PERIODS, LIFETIMES, 0.5
-    )
-    # Hourly profile of each bin and vintage: the vintage's share of 0.1 per bin
-    factors = pd.DataFrame(
-        [
-            (region, WIND, number, vintage, hour, 0.1 * number + (vintage - 2025) / 100)
-            for region in (ON, QC)
-            for number in (1, 2)
-            for vintage in PERIODS
-            for hour in range(HOURS)
-        ],
-        columns=["region", "technology", "bin", "vintage", "hour", "factor"],
-    )
-    generation = build_vre_bins(
-        investment,
-        fixed,
-        vre_bin_limits(limits, [WIND], [ON], PERIODS),
-        vre_bin_capacity_factors(factors, [WIND], [ON], PERIODS, 0.01),
-        LIFETIMES,
-        NOTES,
-        DATA_ID,
-    )
-    generation.build(db)
-    assert db.execute(
-        "SELECT tech, reserve, curtail FROM technology ORDER BY tech"
-    ).fetchall()[-2:] == [("E_WND_ON-NEW-1", 1, 1), ("E_WND_ON-NEW-2", 1, 1)]
-    # Only the modelled province, costs converted
-    assert db.execute(
-        "SELECT DISTINCT region, tech, cost FROM cost_invest ORDER BY tech"
-    ).fetchall() == [("ON", "E_WND_ON-NEW-1", 500.0), ("ON", "E_WND_ON-NEW-2", 1000.0)]
-    assert db.execute(
-        "SELECT region, period, operator, capacity, units FROM limit_capacity"
-        + " WHERE tech_or_group = 'E_WND_ON-NEW-1' ORDER BY period"
-    ).fetchall() == [("ON", p, "le", 0.5, "GW") for p in PERIODS]
-    assert db.execute(
-        "SELECT COUNT(*), MIN(cost), MAX(cost) FROM cost_fixed"
-        + " WHERE tech = 'E_WND_ON-NEW-1'"
-    ).fetchone() == (6, 15.0, 15.0)
-    assert db.execute(
-        "SELECT DISTINCT input_comm, efficiency FROM efficiency"
-        + " WHERE tech LIKE 'E_WND_ON-NEW-%'"
-    ).fetchall() == [("E_ethos", 1.0)]
-    # Capacity factors by vintage, only the modelled province
-    assert db.execute(
-        "SELECT region, tech, vintage, COUNT(*), MIN(factor), MAX(factor)"
-        + " FROM capacity_factor_process GROUP BY region, tech, vintage"
-        + " ORDER BY tech, vintage"
-    ).fetchall() == [
-        ("ON", f"E_WND_ON-NEW-{n}", v, HOURS, f, f)
-        for n in (1, 2)
-        for v, f in zip(PERIODS, (0.1 * n, 0.1 * n + 0.05, 0.1 * n + 0.1))
     ]

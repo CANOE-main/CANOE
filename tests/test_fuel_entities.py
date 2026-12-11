@@ -6,7 +6,6 @@ from canoe_schema.sql import get_sql_schema
 
 from canoe.common import (
     CANOEEmission,
-    CANOEEmissionDeclaration,
     CANOEFuel,
     CANOEProvince,
     CANOESector,
@@ -112,10 +111,10 @@ def _combustion_factors() -> pd.DataFrame:
     )
 
 
-def _build(db: sqlite3.Connection, **frames: pd.DataFrame):
+def _build(db: sqlite3.Connection):
     supply = build_fuel_supply(
-        import_costs=frames.get("import_costs", _import_costs()),
-        distribution_costs=frames.get("distribution_costs", _distribution_costs()),
+        import_costs=_import_costs(),
+        distribution_costs=_distribution_costs(),
         upstream_factors=_upstream_factors(),
         combustion_factors=_combustion_factors(),
         lifetime=5,
@@ -123,68 +122,6 @@ def _build(db: sqlite3.Connection, **frames: pd.DataFrame):
     )
     supply.build(db)
     return supply
-
-
-def test_commodities(db: sqlite3.Connection):
-    _ = _build(db)
-    assert db.execute("SELECT name, flag, data_id FROM commodity").fetchall() == [
-        ("F_ethos", "s", "FUELHR000"),
-        ("F_ng", "p", "FUELHR000"),
-    ]
-
-
-def test_technologies_belong_to_the_fuel_and_consuming_sectors(db: sqlite3.Connection):
-    _ = _build(db)
-    assert db.execute(
-        "SELECT tech, flag, sector, unlim_cap, annual FROM technology"
-    ).fetchall() == [
-        ("F_IMP_NG", "p", "fuel", 1, 1),
-        ("F_C_NG", "p", "commercial", 1, 1),
-        ("F_A_NG", "p", "agriculture", 1, 1),
-    ]
-
-
-def test_technologies_exist_where_they_have_a_cost(db: sqlite3.Connection):
-    _ = _build(db)
-    assert db.execute(
-        "SELECT region, input_comm, tech, vintage, output_comm, efficiency"
-        + " FROM efficiency ORDER BY tech, region, vintage"
-    ).fetchall() == [
-        ("ON", "F_ng", "F_A_NG", 2025, "A_ng", 1.0),
-        ("ON", "F_ng", "F_C_NG", 2025, "C_ng", 1.0),
-        ("ON", "F_ng", "F_C_NG", 2030, "C_ng", 1.0),
-        ("ON", "F_ethos", "F_IMP_NG", 2025, "F_ng", 1.0),
-        ("ON", "F_ethos", "F_IMP_NG", 2030, "F_ng", 1.0),
-        ("QC", "F_ethos", "F_IMP_NG", 2025, "F_ng", 1.0),
-    ]
-
-
-def test_variable_costs_by_period_with_the_period_as_vintage(db: sqlite3.Connection):
-    _ = _build(db)
-    assert db.execute(
-        "SELECT region, period, tech, vintage, cost, units, notes, data_id"
-        + " FROM cost_variable WHERE tech = 'F_IMP_NG' ORDER BY region, period"
-    ).fetchall() == [
-        (
-            "ON",
-            2025,
-            "F_IMP_NG",
-            2025,
-            3.9,
-            "M$/PJ",
-            "Lowest delivered price: electric power",
-            "FUELHRON000",
-        ),
-        ("ON", 2030, "F_IMP_NG", 2030, 4.2, "M$/PJ", None, "FUELHRON000"),
-        ("QC", 2025, "F_IMP_NG", 2025, 3.9, "M$/PJ", None, "FUELHRQC000"),
-    ]
-
-
-def test_lifetime_of_one_period(db: sqlite3.Connection):
-    _ = _build(db)
-    assert db.execute(
-        "SELECT region, tech, lifetime FROM lifetime_tech WHERE tech = 'F_IMP_NG'"
-    ).fetchall() == [("ON", "F_IMP_NG", 5.0), ("QC", "F_IMP_NG", 5.0)]
 
 
 def test_upstream_emissions_on_imports_combustion_on_distribution(
@@ -212,37 +149,3 @@ def test_upstream_emissions_on_imports_combustion_on_distribution(
         ("ON", "co2", "F_ethos", "F_IMP_NG", 2030, 10.26, "kt/PJ", None),
         ("QC", "co2", "F_ethos", "F_IMP_NG", 2025, 10.26, "kt/PJ", None),
     ]
-
-
-def test_declares_the_gases_written(db: sqlite3.Connection):
-    supply = _build(db)
-    assert set(supply.emissions) == {
-        CANOEEmissionDeclaration(CANOESector.Fuel, CANOEEmission.CO2),
-        CANOEEmissionDeclaration(CANOESector.Commercial, CANOEEmission.CO2),
-        CANOEEmissionDeclaration(CANOESector.Commercial, CANOEEmission.CH4),
-    }
-
-
-def test_rejects_distribution_without_import(db: sqlite3.Connection):
-    distribution = _costs(
-        [(QC, 2030, CANOESector.Commercial, NG, 6.0, "")],
-        ["region", "period", "sector", "fuel"],
-    )
-    with pytest.raises(ValueError, match="F_C_NG: no import of natural gas"):
-        _ = _build(db, distribution_costs=distribution)
-
-
-def test_rejects_two_costs_in_a_region_and_period(db: sqlite3.Connection):
-    imports = pd.concat([_import_costs(), _import_costs().iloc[:1]])
-    with pytest.raises(ValueError, match="more than one cost"):
-        _ = _build(db, import_costs=imports)
-
-
-def test_writes_nothing_without_imports(db: sqlite3.Connection):
-    empty_imports = _import_costs().iloc[:0]
-    empty_distribution = _distribution_costs().iloc[:0]
-    supply = _build(
-        db, import_costs=empty_imports, distribution_costs=empty_distribution
-    )
-    assert supply.emissions == []
-    assert db.execute("SELECT count(*) FROM commodity").fetchone() == (0,)

@@ -22,7 +22,7 @@ from canoe.common.sectors import CANOESector
 
 def get_cer_gdp(cache_config: GoldConnectorConfig, scenario: str) -> pd.DataFrame:
     """
-    Projected real GDP of Canada (CER Canada's Energy Future 2023 macro indicators).
+    Projected real GDP of Canada (CER Canada's Energy Future 2026 macro indicators).
 
     Parameters
     ----------
@@ -35,22 +35,26 @@ def get_cer_gdp(cache_config: GoldConnectorConfig, scenario: str) -> pd.DataFram
     Returns
     -------
     pd.DataFrame
-        Columns `year` and `gdp` (2012 $ millions).
+        Columns `year` and `gdp` (millions of constant dollars; the dollar year is
+        part of the variable name in the data, `Real Gross Domestic Product ($2017
+        Millions)` in the 2026 edition, and is not needed: only growth is used).
 
     Raises
     ------
     ValueError
-        If the scenario has no GDP in the data.
+        If the scenario has no GDP in the data, or the data has more than one real
+        GDP variable.
     """
     cache_path = cache_config.cache_dir / Path("silver") / cache_config.cache_date
     file_folder = cache_path / "cer_macro"
     file_path = file_folder / f"cer_macro_{cache_config.cache_date}.parquet"
     logger.debug(f"Loading cached CER GDP projections, scenario {scenario}")
     df = pd.read_parquet(file_path)
-    rows = df.loc[
-        (df["Scenario"] == scenario)
-        & (df["Variable"] == "Real Gross Domestic Product ($2012 Millions)")
-    ]
+    is_gdp = df["Variable"].str.match(r"Real Gross Domestic Product \(\$\d{4} Millions\)$")
+    variables = sorted(df.loc[is_gdp, "Variable"].unique())
+    if len(variables) > 1:
+        raise ValueError(f"CER macro indicators: several real GDP variables {variables}")
+    rows = df.loc[(df["Scenario"] == scenario) & is_gdp]
     if rows.empty:
         raise ValueError(
             f"CER macro indicators: no real GDP for scenario {scenario!r}; scenarios: "

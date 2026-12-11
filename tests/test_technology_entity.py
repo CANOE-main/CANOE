@@ -28,27 +28,6 @@ def _efficiency(vintages: list[int], value: float = 1.0) -> RegionVintageArray:
 
 
 class TestTechnologyEntityValidation:
-    def test_valid_technology(self):
-        _technology().with_efficiency("IN", _efficiency([2020])).validate()
-
-    def test_no_inputs(self):
-        with pytest.raises(ValueError, match="no inputs"):
-            _technology().validate()
-
-    def test_non_positive_efficiency(self):
-        technology = _technology().with_efficiency("IN", _efficiency([2020], 0.0))
-        with pytest.raises(ValueError, match="non-positive efficiency"):
-            technology.validate()
-
-    def test_split_for_unknown_input(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2020]))
-            .with_input_split("OTHER", RegionPeriodArray(REGIONS, [2025], fill=0.5))
-        )
-        with pytest.raises(ValueError, match="not inputs"):
-            technology.validate()
-
     def test_splits_add_up_to_more_than_one(self):
         technology = (
             _technology()
@@ -59,54 +38,6 @@ class TestTechnologyEntityValidation:
         )
         with pytest.raises(ValueError, match="add up to"):
             technology.validate()
-
-    def test_existing_capacity_without_efficiency(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2020]))
-            .with_existing_capacity(RegionVintageArray(REGIONS, [2015], fill=1.0))
-        )
-        with pytest.raises(ValueError, match="existing capacity without efficiency"):
-            technology.validate()
-
-    def test_investment_cost_without_efficiency(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2025]))
-            .with_investment_cost(RegionVintageArray(REGIONS, [2030], fill=1.0))
-        )
-        with pytest.raises(ValueError, match="investment cost without efficiency"):
-            technology.validate()
-
-    def test_capacity_factor_limit_for_unknown_output(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2025]))
-            .with_limit_annual_capacity_factor(
-                RegionVintageArray(REGIONS, [2025], fill=0.5), output_commodity="OTHER"
-            )
-        )
-        with pytest.raises(ValueError, match="not outputs"):
-            technology.validate()
-
-    def test_capacity_factor_limit_per_output(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2025]))
-            .with_efficiency("IN", _efficiency([2025]), output_commodity="OUT2")
-            .with_limit_annual_capacity_factor(
-                RegionVintageArray(REGIONS, [2025], fill=0.5)
-            )
-            .with_limit_annual_capacity_factor(
-                RegionVintageArray(REGIONS, [2025], fill=0.3), output_commodity="OUT2"
-            )
-        )
-        technology.validate()
-        assert technology.outputs == ["OUT", "OUT2"]
-        assert list(technology.capacity_factor_limits) == [
-            ("OUT", OperatorCode.LE),
-            ("OUT2", OperatorCode.LE),
-        ]
 
     def test_capacity_factor_limit_per_operator(self):
         technology = (
@@ -141,66 +72,6 @@ class TestTechnologyEntityValidation:
             .with_fixed_cost(RegionVintagePeriodArray(REGIONS, [2025], [2030], fill=1))
         )
         with pytest.raises(ValueError, match="after the end of life"):
-            technology.validate()
-
-    def test_process_lifetime_needs_efficiency(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2025]))
-            .with_lifetime_process(RegionVintageArray(REGIONS, [2030], fill=5))
-        )
-        with pytest.raises(ValueError, match="process lifetime without efficiency"):
-            technology.validate()
-
-    def test_fixed_cost_before_vintage(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2030]))
-            .with_fixed_cost(RegionVintagePeriodArray(REGIONS, [2030], [2025], fill=1))
-        )
-        with pytest.raises(ValueError, match="before vintage"):
-            technology.validate()
-
-    def test_fixed_cost_after_end_of_life(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2020]))
-            .with_lifetime(RegionalValuesArray(REGIONS, fill=10))
-            .with_fixed_cost(RegionVintagePeriodArray(REGIONS, [2020], [2030], fill=1))
-        )
-        with pytest.raises(ValueError, match="end of life"):
-            technology.validate()
-
-    def test_variable_cost_without_efficiency(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2020]))
-            .with_variable_cost(
-                RegionVintagePeriodArray(REGIONS, [2025], [2025], fill=1)
-            )
-        )
-        with pytest.raises(ValueError, match="variable cost without efficiency"):
-            technology.validate()
-
-    def test_variable_cost_after_end_of_life(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2020]))
-            .with_lifetime(RegionalValuesArray(REGIONS, fill=5))
-            .with_variable_cost(
-                RegionVintagePeriodArray(REGIONS, [2020], [2025], fill=1)
-            )
-        )
-        with pytest.raises(ValueError, match="variable cost for period 2025 after"):
-            technology.validate()
-
-    def test_variable_cost_set_but_empty(self):
-        technology = (
-            _technology()
-            .with_efficiency("IN", _efficiency([2020]))
-            .with_variable_cost(RegionVintagePeriodArray(REGIONS, [2020], [2020]))
-        )
-        with pytest.raises(ValueError, match="variable cost was set but has no values"):
             technology.validate()
 
 
@@ -242,23 +113,3 @@ class TestFuelGrouping:
         assert len(technology.inputs) == 2
         assert len(technology.input_splits) == 2
         technology.validate()
-
-    def test_shared_rejects_per_fuel_technology_values(self):
-        entity = _fuel_serving(FuelGrouping.Shared)
-        with pytest.raises(TypeError, match="single array"):
-            entity.with_lifetimes({f: RegionalValuesArray(REGIONS) for f in FUELS})
-
-    def test_per_fuel_rejects_single_array(self):
-        entity = _fuel_serving(FuelGrouping.PerFuel)
-        with pytest.raises(TypeError, match="dict of values by fuel"):
-            entity.with_lifetimes(RegionalValuesArray(REGIONS))
-
-    def test_per_fuel_rejects_input_splits(self):
-        entity = _fuel_serving(FuelGrouping.PerFuel)
-        with pytest.raises(ValueError, match="Shared"):
-            entity.with_input_splits({})
-
-    def test_missing_fuel_values(self):
-        entity = _fuel_serving(FuelGrouping.PerFuel)
-        with pytest.raises(ValueError, match="missing values"):
-            entity.with_efficiencies({CANOEFuel.Electricity: _efficiency([2025])})

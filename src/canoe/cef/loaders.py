@@ -6,11 +6,35 @@ column names and the labels of the source, and returns a tidy frame in CANOE ter
 """
 
 from pathlib import Path
+from typing import Literal
 
 import pandas as pd
 from loguru import logger
 
 from canoe.common import CANOEFuel, CANOEProvince, CANOESector, GoldConnectorConfig
+
+CEFScenario = Literal["Global Net-zero", "Canada Net-zero", "Current Measures"]
+"""Scenarios of the CER Canada's Energy Future 2023 end-use table (`cef`), as named in
+the data. CEF is on its own CER edition, older than the one of `cer_macro` (see
+`canoe.common.projections.CERScenario`), so it keeps its own scenario names."""
+
+
+def cef_scenario_code(scenario: CEFScenario) -> str:
+    """
+    Code of the scenario in the data set codes of CEF sectors (e.g. CM in TRPCM003),
+    so databases of several scenarios can be told apart.
+
+    Examples
+    --------
+    >>> cef_scenario_code("Canada Net-zero")
+    'CZ'
+    """
+    codes: dict[CEFScenario, str] = {
+        "Global Net-zero": "GZ",
+        "Canada Net-zero": "CZ",
+        "Current Measures": "CM",
+    }
+    return codes[scenario]
 
 
 def cef_fuels(sector: CANOESector) -> dict[str, CANOEFuel | None]:
@@ -59,7 +83,7 @@ def cef_fuels(sector: CANOESector) -> dict[str, CANOEFuel | None]:
 
 
 def get_cef_end_use_demand(
-    cache_config: GoldConnectorConfig, scenario: str, sector: CANOESector
+    cache_config: GoldConnectorConfig, scenario: CEFScenario, sector: CANOESector
 ) -> pd.DataFrame:
     """
     Projected end-use energy demand of `sector` by province and fuel, CER Canada's
@@ -69,9 +93,8 @@ def get_cef_end_use_demand(
     ----------
     cache_config : GoldConnectorConfig
         Location and date of the cache.
-    scenario : str
-        CER scenario, as named in the data (see
-        `canoe.common.projections.CERScenario`).
+    scenario : CEFScenario
+        CER scenario, as named in the data.
     sector : CANOESector
         End-use sector, see `CANOESector.get_cef_sector`.
 

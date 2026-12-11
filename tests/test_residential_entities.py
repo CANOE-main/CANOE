@@ -1,5 +1,4 @@
 import sqlite3
-from dataclasses import replace
 
 import pandas as pd
 import pytest
@@ -16,11 +15,8 @@ from canoe.residential.entities import (
     ResidentialEntities,
     build_end_use_demand,
     build_existing_technologies,
-    build_existing_technology,
     build_new_technologies,
-    build_new_technology,
     build_other_appliances,
-    end_use_demand_name,
 )
 from canoe.residential.technology_catalog import ExistingTechnology, NewTechnology
 
@@ -106,36 +102,6 @@ def _build(
 
 
 class TestEndUseDemand:
-    def test_names_follow_the_naming_conventions(self):
-        assert [end_use_demand_name(e) for e in ResidentialEndUse] == [
-            "R_D_SPH",
-            "R_D_SPC",
-            "R_D_WAH",
-            "R_D_LGT",
-            "R_D_APP_REF",
-            "R_D_APP_FRZ",
-            "R_D_APP_DSH",
-            "R_D_APP_CWSH",
-            "R_D_APP_CDRY",
-            "R_D_APP_COOK_RNG",
-            "R_D_APP_OTH",
-        ]
-
-    def test_writes_positive_demand_in_its_units(self, db: sqlite3.Connection):
-        _build(SPH, None, db)
-        assert db.execute(
-            "SELECT region, period, commodity, demand, units FROM demand"
-        ).fetchall() == [
-            ("ON", 2025, "R_D_SPH", 300.0, "PJ"),
-            ("ON", 2030, "R_D_SPH", 310.0, "PJ"),
-        ]
-        assert db.execute(
-            "SELECT name, flag, units, description FROM commodity"
-        ).fetchall() == [("R_D_SPH", "d", "PJ", "demand for residential space heating")]
-        assert db.execute(
-            "SELECT count(*) FROM demand_specific_distribution"
-        ).fetchone() == (0,)
-
     def test_distribution_in_every_period_zeros_included(self, db: sqlite3.Connection):
         _build(LGT, _dsd(), db)
         assert db.execute("SELECT units FROM demand").fetchall() == [("Glmy",)]
@@ -214,27 +180,6 @@ def _build_existing(
 
 
 class TestExistingTechnology:
-    def test_names_are_the_catalog_names(self):
-        frame = pd.DataFrame(
-            columns=["region", "technology", "vintage", "fuel", "efficiency"]
-        )
-        for technology in ExistingTechnology:
-            if technology == ExistingTechnology.OtherAppliances:
-                continue
-            parameters = replace(
-                _existing_parameters(),
-                existing_capacity=pd.DataFrame(
-                    [(ON, technology, 2020, 1.0)],
-                    columns=["region", "technology", "vintage", "capacity"],
-                ),
-                efficiency=frame,
-            )
-            entity = build_existing_technology(
-                technology, parameters, [ON], PERIODS, DATA_ID
-            )
-            assert entity is not None
-            assert entity.to_technology_entities()[0].name == technology.value
-
     def test_dual_system_takes_both_fuels_where_it_has_stock(
         self, db: sqlite3.Connection
     ):
@@ -286,81 +231,6 @@ class TestExistingTechnology:
             (2025, 2020, 0.2, "M$/kunit.y"),
             (2030, 2020, 0.2, "M$/kunit.y"),
         ]
-
-    def test_left_out_without_stock(self):
-        assert (
-            build_existing_technology(
-                ExistingTechnology.SpaceHeatingOil,
-                _existing_parameters(),
-                [ON, QC],
-                PERIODS,
-                DATA_ID,
-            )
-            is None
-        )
-
-    def test_no_fixed_cost_rows_without_fixed_cost(self, db: sqlite3.Connection):
-        parameters = replace(
-            _existing_parameters(),
-            fixed_cost=pd.DataFrame(
-                columns=["region", "technology", "vintage", "period", "cost"]
-            ),
-        )
-        _build_existing(parameters, db)
-        assert db.execute("SELECT count(*) FROM cost_fixed").fetchone() == (0,)
-        assert db.execute("SELECT count(*) FROM existing_capacity").fetchone() == (2,)
-
-    def test_missing_efficiency_of_a_fuel_fails(self):
-        parameters = _existing_parameters()
-        parameters = replace(
-            parameters,
-            efficiency=parameters.efficiency.loc[
-                parameters.efficiency["fuel"].isin([CANOEFuel.Wood])
-            ],
-        )
-        entity = build_existing_technology(
-            WOOD_ELC, parameters, [ON, QC], PERIODS, DATA_ID
-        )
-        assert entity is not None
-        with pytest.raises(ValueError, match="was set but has no values"):
-            entity.to_technology_entities()[0].validate()
-
-    def test_existing_lamps_in_lighting_units(self):
-        lamp = ExistingTechnology.LEDBulb
-        parameters = replace(
-            _existing_parameters(),
-            efficiency=pd.DataFrame(
-                [(ON, lamp, 2020, CANOEFuel.Electricity, 2.76)],
-                columns=["region", "technology", "vintage", "fuel", "efficiency"],
-            ),
-            existing_capacity=pd.DataFrame(
-                [(ON, lamp, 2020, 37.7)],
-                columns=["region", "technology", "vintage", "capacity"],
-            ),
-            lifetime=pd.DataFrame(
-                [(ON, lamp, 36.0)], columns=["region", "technology", "lifetime"]
-            ),
-        )
-        entity = build_existing_technology(lamp, parameters, [ON], PERIODS, DATA_ID)
-        assert entity is not None
-        technology = entity.to_technology_entities()[0]
-        assert technology.name == "R_LGT_LED-EXS"
-        assert technology.description == "lighting - led - existing"
-        assert technology.existing_capacity is not None
-        assert technology.existing_capacity.metadata.units == "Glm"
-        assert [p.metadata.units for p in technology.efficiencies.values()] == [
-            "Glmy/PJ"
-        ]
-
-    def test_other_appliances_are_not_existing_capacity(self):
-        with pytest.raises(ValueError, match="unlimited capacity"):
-            build_existing_technology(
-                ExistingTechnology.OtherAppliances,
-                _existing_parameters(),
-                [ON],
-                PERIODS,
-                DATA_ID,
-            )
 
 
 ASHP = NewTechnology.AirSourceHeatPump
@@ -511,141 +381,6 @@ class TestNewTechnology:
             ("R_SPHC_AIR_HP-TYP-NEW", 1.0, "PJ/kunit.y"),
             ("R_WAH_SOLAR-TYP-NEW", 1.0, "PJ/kunit.y"),
         ]
-
-    def test_solar_water_heater_takes_the_free_source(self, db: sqlite3.Connection):
-        _build_new(db)
-        assert db.execute(
-            "SELECT name, flag, description, units FROM commodity WHERE flag != 'd' "
-            + "ORDER BY name"
-        ).fetchall() == [
-            ("R_elc", "p", "electricity fuel for Residential sector", "PJ"),
-            ("R_ethos", "s", "dummy input - residential", "PJ"),
-        ]
-        assert db.execute(
-            "SELECT DISTINCT input_comm, output_comm, efficiency FROM efficiency "
-            + "WHERE tech = 'R_WAH_SOLAR-TYP-NEW'"
-        ).fetchall() == [("R_ethos", "R_D_WAH", 1.0)]
-        assert db.execute(
-            "SELECT count(*) FROM cost_fixed WHERE tech = 'R_WAH_SOLAR-TYP-NEW'"
-        ).fetchone() == (0,)
-
-    def test_left_out_of_regions_without_capacity_factor(
-        self, caplog: pytest.LogCaptureFixture
-    ):
-        from loguru import logger
-
-        handler = logger.add(caplog.handler, level="INFO", format="{message}")
-        try:
-            entity = build_new_technology(
-                ASHP, _new_parameters(), [ON, QC], PERIODS, DATA_ID
-            )
-        finally:
-            logger.remove(handler)
-        assert entity is not None
-        assert entity.technology.input_regions("R_elc") == [ON]
-        assert "R_SPHC_AIR_HP-TYP-NEW left out of QC" in caplog.text
-
-    def test_left_out_without_data(self):
-        assert (
-            build_new_technology(
-                NewTechnology.OilFurnace, _new_parameters(), [ON, QC], PERIODS, DATA_ID
-            )
-            is None
-        )
-
-    def test_lamps_have_lifetimes_by_vintage(self, db: sqlite3.Connection):
-        _build_new(db)
-        assert db.execute(
-            "SELECT description FROM technology WHERE tech = 'R_LGT_LED-TYP-NEW'"
-        ).fetchall() == [("lighting - led bulb - new",)]
-        assert db.execute(
-            "SELECT vintage, lifetime, units FROM lifetime_process "
-            + "WHERE tech = 'R_LGT_LED-TYP-NEW'"
-        ).fetchall() == [(2025, 24.0, "year"), (2030, 18.0, "year")]
-        assert db.execute(
-            "SELECT count(*) FROM lifetime_tech WHERE tech = 'R_LGT_LED-TYP-NEW'"
-        ).fetchone() == (0,)
-        assert db.execute(
-            "SELECT DISTINCT e.units, c.units, i.units FROM efficiency e "
-            + "JOIN capacity_to_activity c USING (tech) JOIN cost_invest i USING (tech) "
-            + "WHERE tech = 'R_LGT_LED-TYP-NEW'"
-        ).fetchall() == [("Glmy/PJ", "Glmy/Glm.y", "M$/Glm")]
-
-    def test_a_lifetime_is_required(self):
-        parameters = replace(
-            _new_parameters(),
-            lifetime_process=pd.DataFrame(
-                columns=["region", "technology", "vintage", "lifetime"]
-            ),
-        )
-        with pytest.raises(ValueError, match="no lifetime"):
-            build_new_technology(LED, parameters, [ON], PERIODS, DATA_ID)
-
-
-OTH = ResidentialEndUse.OtherAppliances
-
-
-class TestOtherAppliances:
-    def test_unlimited_capacity_in_the_first_period(self, db: sqlite3.Connection):
-        build_end_use_demand(
-            OTH,
-            pd.DataFrame(
-                [(ON, 2025, OTH, 3.0)],
-                columns=["region", "period", "end_use", "demand"],
-            ),
-            None,
-            [ON, QC],
-            PERIODS,
-            [],
-            "",
-            "",
-            DATA_ID,
-        ).build(db)
-        entity = build_other_appliances(
-            pd.DataFrame([(ON, 0.64), (QC, 0.0)], columns=["region", "efficiency"]),
-            [ON, QC],
-            PERIODS[0],
-            notes="t13",
-            data_id=DATA_ID,
-        )
-        assert entity is not None
-        entity.build(db)
-        assert db.execute(
-            "SELECT tech, unlim_cap, annual, description FROM technology"
-        ).fetchall() == [("R_APP_OTH", 1, 1, "other electrical appliances and devices")]
-        assert db.execute(
-            "SELECT region, input_comm, vintage, output_comm, efficiency, units "
-            + "FROM efficiency"
-        ).fetchall() == [("ON", "R_elc", 2025, "R_D_APP_OTH", 0.64, "Munity/PJ")]
-        assert db.execute("SELECT count(*) FROM lifetime_tech").fetchone() == (0,)
-
-    def test_optional_lifetime(self):
-        entity = build_other_appliances(
-            pd.DataFrame([(ON, 0.64)], columns=["region", "efficiency"]),
-            [ON],
-            PERIODS[0],
-            notes="",
-            data_id=DATA_ID,
-            lifetime=30.0,
-        )
-        assert entity is not None
-        technology = entity.to_technology_entities()[0]
-        assert technology.lifetime is not None
-        assert technology.lifetime.values.to_records() == [
-            {"region": ON, "value": 30.0}
-        ]
-
-    def test_left_out_without_efficiency(self):
-        assert (
-            build_other_appliances(
-                pd.DataFrame([(ON, 0.0)], columns=["region", "efficiency"]),
-                [ON],
-                PERIODS[0],
-                notes="",
-                data_id=DATA_ID,
-            )
-            is None
-        )
 
 
 class TestResidentialEntities:

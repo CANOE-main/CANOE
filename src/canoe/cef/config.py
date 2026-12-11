@@ -28,8 +28,8 @@ from canoe.common import (
     GoldConnectorConfig,
     naming,
 )
+from canoe.cef.loaders import CEFScenario, cef_scenario_code
 from canoe.common.projections import (
-    CERScenario,
     DemandProjectionPoint,
     RejectsDeprecatedProjectionFields,
 )
@@ -105,8 +105,8 @@ class CANOECEFConfig(RejectsDeprecatedProjectionFields, InheritsFromBase, CANOEM
     residential, industry or transportation. CEF industry includes agriculture."""
 
     # Data
-    scenario: CERScenario
-    """CER Canada's Energy Future scenario whose demand is read. Its code goes in the
+    scenario: CEFScenario
+    """CER Canada's Energy Future 2023 scenario whose demand is read. Its code goes in the
     data set codes (e.g. CM in TRPCM003)."""
 
     demand_projection_point: DemandProjectionPoint = inherit()
@@ -164,7 +164,7 @@ class CANOECEFConfig(RejectsDeprecatedProjectionFields, InheritsFromBase, CANOEM
     def get_dataset_code(self) -> str:
         return naming.get_dataset_code(
             sector=self.sector,
-            resolution_str=self.scenario.get_dataset_code_description(),
+            resolution_str=cef_scenario_code(self.scenario),
             version_code=self.data_version,
             province=None,
         )

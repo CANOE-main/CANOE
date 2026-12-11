@@ -24,7 +24,7 @@ The ETL pipeline transforms raw sectoral data into a standardized SQLite format 
 
 ### Base Year & Temporal Scaling
 - **Base Year**: Industrial energy demand is anchored to the NRCan CEUD base year (e.g., 2022).
-- **GDP Scaling**: Future demand periods (specified in `params.yaml`) are projected by scaling base-year values with GDP growth trajectories from the **CER Global Net-zero** scenario.
+- **GDP Scaling**: Future demand periods (specified in `params.yaml`) are projected by scaling base-year values with GDP growth trajectories from the **CER Canada Net-zero** scenario.
 
 ### Atlantic Province Allocation
 Because NRCan often aggregates Atlantic provinces, a specific split is performed:

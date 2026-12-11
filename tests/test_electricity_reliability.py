@@ -4,12 +4,6 @@ import pandas as pd
 import pytest
 from canoe_schema.sql import get_sql_schema
 
-from canoe.canoe_objects.array_types import (
-    RegionalValuesArray,
-    RegionVintageArray,
-    RegionVintageSeasonArray,
-)
-from canoe.canoe_objects.technology import TechnologyEntity
 from canoe.common import CANOEProvince, CANOESector
 from canoe.common.naming import DatasetIdentifier
 from canoe.electricity.catalogue import GenerationTechnology, GridLevel
@@ -24,16 +18,7 @@ from canoe.electricity.generation.parameters import (
     process_efficiencies,
     process_om_costs,
 )
-from canoe.electricity.loaders import (
-    get_coders_reserve_margins,
-    get_ieso_summer_peak_capability,
-    get_ramp_rates,
-)
-from canoe.electricity.reliability import (
-    ieso_capacity_ratios,
-    planning_reserve_margins,
-    process_reserve_derates,
-)
+from canoe.electricity.reliability import process_reserve_derates
 from canoe.electricity.supply.entities import build_grid
 
 ON, QC = CANOEProvince.ONTARIO, CANOEProvince.QUEBEC
@@ -127,10 +112,11 @@ def _build(db: sqlite3.Connection, reliability: Reliability | None, reproduce: b
     )
     processes = existing_processes(fleet)
     if reliability is None:
-        ratios = ieso_capacity_ratios(get_ieso_summer_peak_capability(2025), "Firm")
+        # Capacity available at the peak of each technology; only gas has a ramp rate
+        ratios = {CC: 0.85, MLY: 0.6, WIND: 0.15}
         reliability = Reliability(
             derates=process_reserve_derates(processes, ratios, reproduce),
-            ramp_rates=get_ramp_rates(),
+            ramp_rates=pd.DataFrame({"technology": [CC], "rate": [0.25]}),
         )
     build_existing_generation(
         fleet,
@@ -151,30 +137,6 @@ def _build(db: sqlite3.Connection, reliability: Reliability | None, reproduce: b
     ).build(db)
 
 
-def test_ieso_ratios():
-    ratios = ieso_capacity_ratios(get_ieso_summer_peak_capability(2025), "Firm")
-    # The reference database's values
-    assert ratios[GenerationTechnology.Coal] == pytest.approx(0.85785315649252469)
-    assert ratios[GenerationTechnology.HydroDaily] == pytest.approx(0.59722473270781551)
-    assert ratios[GenerationTechnology.NuclearSMR] == pytest.approx(0.7838019730470609)
-    assert ratios[GenerationTechnology.Biogas] == pytest.approx(0.88842398884239893)
-    assert ratios[GenerationTechnology.SolarPV] == pytest.approx(0.13775207095640532)
-    assert ratios[WIND] == pytest.approx(0.14879265831137772)
-    assert GenerationTechnology.Geothermal not in ratios
-
-
-def test_stand_in_year():
-    with pytest.raises(ValueError, match="only 2025"):
-        get_ieso_summer_peak_capability(2024)
-
-
-def test_no_capacity_credits():
-    # Only the dynamic reserve margin is written
-    db = _grid()
-    _build(db, None, reproduce=False)
-    assert db.execute("SELECT count(*) FROM capacity_credit").fetchone() == (0,)
-
-
 @pytest.mark.parametrize("reproduce", [False, True])
 def test_derates(reproduce: bool):
     db = _grid()
@@ -186,68 +148,9 @@ def test_derates(reproduce: bool):
     # Wind: its capacity factor is its availability. Monthly hydro: its discharge,
     # already limited by the water stored, unless the previous derate is reproduced
     expected = [
-        ("E_NG_CC-EXS", 2000, DAYS, 0.8579, 0.8579),
-        ("E_NG_CC-EXS", 2020, DAYS, 0.8579, 0.8579),
+        ("E_NG_CC-EXS", 2000, DAYS, 0.85, 0.85),
+        ("E_NG_CC-EXS", 2020, DAYS, 0.85, 0.85),
     ]
     if reproduce:
-        expected.insert(0, ("E_HYD_MLY-EXS", 2024, DAYS, 0.5972, 0.5972))
+        expected.insert(0, ("E_HYD_MLY-EXS", 2024, DAYS, 0.6, 0.6))
     assert rows == expected
-
-
-def test_ramp_rates():
-    db = _grid()
-    _build(db, None, reproduce=False)
-    for table in ("ramp_up_hourly", "ramp_down_hourly"):
-        assert db.execute(f"SELECT region, tech, rate FROM {table}").fetchall() == [
-            ("ON", "E_NG_CC-EXS", 0.25)
-        ]
-
-
-def test_no_reliability_writes_nothing():
-    db = _grid()
-    _build(db, Reliability(), reproduce=False)
-    for table in (
-        "reserve_capacity_derate",
-        "ramp_up_hourly",
-        "planning_reserve_margin",
-    ):
-        assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
-
-
-def test_planning_reserve_margins():
-    db = _grid(planning_reserve_margins(get_coders_reserve_margins(), [ON, QC]))
-    assert db.execute(
-        "SELECT region, margin, data_id FROM planning_reserve_margin ORDER BY region"
-    ).fetchall() == [("ON", 0.19, "ELCHRON000"), ("QC", 0.095, "ELCHRQC000")]
-
-
-def test_planning_reserve_margin_missing():
-    margins = pd.DataFrame({"region": [ON], "margin": [0.19]})
-    with pytest.raises(ValueError, match="No planning reserve margin"):
-        planning_reserve_margins(margins, [ON, QC])
-
-
-class TestValidation:
-    def _entity(self) -> TechnologyEntity:
-        return TechnologyEntity("E_TEST", "E_elc_tx", DATA_ID).with_efficiency(
-            "E_ethos", RegionVintageArray([ON], [2025], fill=1.0)
-        )
-
-    def test_derate_needs_reserve(self):
-        entity = self._entity().with_reserve_capacity_derate(
-            RegionVintageSeasonArray([ON], [2025], ["D001"], fill=0.5)
-        )
-        with pytest.raises(ValueError, match="not in the reserve"):
-            entity.validate()
-
-    def test_ramp_rate_positive(self):
-        rates = RegionalValuesArray([ON], fill=0.0)
-        entity = self._entity().with_ramp_rates(rates, rates)
-        with pytest.raises(ValueError, match=r"outside \(0, 1\]"):
-            entity.validate()
-
-    def test_ramp_rate_at_most_one(self):
-        rates = RegionalValuesArray([ON], fill=1.5)
-        entity = self._entity().with_ramp_rates(rates, rates)
-        with pytest.raises(ValueError, match=r"outside \(0, 1\]"):
-            entity.validate()

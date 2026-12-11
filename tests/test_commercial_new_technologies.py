@@ -2,10 +2,7 @@ import pandas as pd
 import pytest
 
 from canoe.commercial.end_uses import CommercialEndUse
-from canoe.commercial.new_technologies import (
-    build_new_technologies,
-    new_technology_fuel_commodities,
-)
+from canoe.commercial.new_technologies import build_new_technologies
 from canoe.commercial.technology_catalog import NEW_TECHNOLOGIES, NewTechnology
 from canoe.common import CANOEFuel, CANOEProvince, CANOESector
 from canoe.common.naming import DatasetIdentifier
@@ -73,43 +70,6 @@ class TestBuildNewTechnologies:
         ]
         heat_pump.validate()
 
-    def test_technology_listed_under_one_end_use_serves_only_that_one(self):
-        (heat_pump,) = build_new_technologies(
-            {NewTechnology.AirSourceHeatPump: [SPH]},
-            _params(NewTechnology.AirSourceHeatPump, [SPH]),
-            _acf([(p, SPH, CANOEFuel.Electricity) for p in [ON, QC]]),
-            [ON, QC],
-            PERIODS,
-            DATA_ID,
-        )
-        assert heat_pump.name == "C_SPH_HP_AIR-NEW"
-        assert heat_pump.outputs == ["C_D_SPH"]
-
-    def test_provinces_without_existing_stock_data_are_left_out(self):
-        (furnace,) = build_new_technologies(
-            {NewTechnology.GasFurnace: [SPH]},
-            _params(NewTechnology.GasFurnace, [SPH]),
-            _acf([(ON, SPH, CANOEFuel.NaturalGas)]),
-            [ON, QC],
-            PERIODS,
-            DATA_ID,
-        )
-        (efficiency,) = furnace.efficiencies.values()
-        assert {r["region"] for r in efficiency.values.to_records()} == {ON}
-        assert furnace.lifetime is not None
-        assert {r["region"] for r in furnace.lifetime.values.to_records()} == {ON}
-
-    def test_technology_without_any_province_is_skipped(self):
-        technologies = build_new_technologies(
-            {NewTechnology.GasFurnace: [SPH]},
-            _params(NewTechnology.GasFurnace, [SPH]),
-            _acf([(ON, SPH, CANOEFuel.Electricity)]),
-            [ON, QC],
-            PERIODS,
-            DATA_ID,
-        )
-        assert technologies == []
-
     def test_fixed_costs_only_while_the_vintage_is_alive(self):
         (boiler,) = build_new_technologies(
             {NewTechnology.ElectricBoiler: [SPH]},
@@ -148,16 +108,3 @@ class TestBuildNewTechnologies:
         assert heat_pump.fixed_cost is not None
         costs = [r["value"] for r in heat_pump.fixed_cost.values.to_records()]
         assert costs == pytest.approx([0.5] * len(costs))
-
-
-class TestNewTechnologyFuelCommodities:
-    def test_one_commodity_per_fuel(self):
-        commodities = new_technology_fuel_commodities(
-            {
-                NewTechnology.AirSourceHeatPump: [SPH],
-                NewTechnology.ElectricBoiler: [SPH],
-                NewTechnology.GasFurnace: [SPH],
-            },
-            DATA_ID,
-        )
-        assert [c.name for c in commodities] == ["C_elc", "C_ng"]

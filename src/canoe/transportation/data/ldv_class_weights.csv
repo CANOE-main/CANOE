@@ -1,0 +1,21 @@
+basis,ceud_class,vehicle_class,fit_active_stock
+nrcan,Car,Compact,449806
+nrcan,Car,Full-size,62671
+nrcan,Car,Mid-size,485256
+nrcan,Car,Minicompact,11795
+nrcan,Car,Station wagon: Mid-size,36816
+nrcan,Car,Station wagon: Small,154457
+nrcan,Car,Subcompact,152389
+nrcan,Car,Two-seater,35890
+nrcan,Light Truck,Minivan,346290
+nrcan,Light Truck,Pickup truck: Small,87537
+nrcan,Light Truck,Pickup truck: Standard,154562
+nrcan,Light Truck,Sport utility vehicle: Small,2789238
+nrcan,Light Truck,Sport utility vehicle: Standard,384051
+nrcan,Light Truck,Van: Cargo,8665
+nrcan,Light Truck,Van: Passenger,1247
+atb,Car,Compact,613990
+atb,Car,Midsize,775090
+atb,Light Truck,Midsize SUV,730341
+atb,Light Truck,Pickup,252011
+atb,Light Truck,Small SUV,2789238
