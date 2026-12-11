@@ -53,8 +53,8 @@ def step_value(rows: pd.DataFrame, column: str, year: int) -> float:
 
 
 def port_shares(ports: pd.DataFrame) -> dict[tuple[Infrastructure, str], float]:
-    """Share of each port type in the ports of its chargers, all years together (the
-    mean count over the years, see `loaders.dunsky_charger_ports`)."""
+    """Share of each port type in the ports of its chargers, all the years of `ports`
+    together (the mean count over them, see `loaders.dunsky_charger_ports`)."""
     totals = ports.groupby(["infrastructure", "port"])["ports"].sum()
     return {
         (infrastructure, port): float(n / totals.loc[infrastructure].sum())

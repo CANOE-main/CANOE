@@ -7,7 +7,10 @@ each in the US sales (EPA OMEGA).
 import numpy as np
 import pandas as pd
 
-from .technology_catalog import Powertrain
+from canoe.common import CANOEProvince
+
+from .ldv_efficiencies import ceud_class
+from .technology_catalog import Powertrain, VehicleTechnology
 
 
 def range_bucket(family: str, miles: float) -> Powertrain:
@@ -124,3 +127,46 @@ def omega_range_shares(
                 raise ValueError(f"No OMEGA {market} {family} sales")
             result[(market, family)] = {b: v / total for b, v in mine.items()}
     return result
+
+
+def new_capacity_range_shares(
+    technologies: list[VehicleTechnology],
+    range_shares: dict[tuple[str, str], dict[Powertrain, float]],
+    provinces: list[CANOEProvince],
+    model_periods: list[int],
+) -> pd.DataFrame:
+    """
+    Share of each range variant of `technologies` in the new BEVs (or PHEVs) of its
+    class, as the previous module: the OMEGA sales share of its market (cars take the
+    "Car" shares, light trucks the "Light Truck" ones, see
+    `ldv_efficiencies.ceud_class`), the same in every province and model period.
+
+    params:
+    - range_shares: see `omega_range_shares`
+
+    Returns columns `region`, `transport_class`, `powertrain`, `vintage` and `share`.
+    """
+    FAMILIES = {Powertrain.BatteryElectric: "BEV", Powertrain.GasolinePlugInHybrid: "PHEV"}
+    rows = []
+    for t in technologies:
+        family = t.powertrain.range_family()
+        if family is None:
+            continue
+        share = range_shares[(ceud_class(t.transport_class), FAMILIES[family])][t.powertrain]
+        rows.extend(
+            (region, t.transport_class, t.powertrain, period, share)
+            for region in provinces
+            for period in model_periods
+        )
+    return pd.DataFrame(
+        rows, columns=["region", "transport_class", "powertrain", "vintage", "share"]
+    )
+
+
+def range_share_notes() -> str:
+    """Note of the range share rows."""
+    return (
+        "Share of each electric range in the 2022 US sales of battery-electric and "
+        + "plug-in hybrid cars or light trucks (EPA OMEGA baseline fleet), as a lower "
+        + "bound on its share of the new capacity of its class and family"
+    )

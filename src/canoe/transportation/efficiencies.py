@@ -65,27 +65,6 @@ def previous_observation(series: pd.Series, year: int) -> float:
     return float(before.iloc[-1] if not before.empty else series.iloc[0])
 
 
-def with_rows_replaced(
-    table: pd.DataFrame, rows: pd.DataFrame, on: list[str]
-) -> pd.DataFrame:
-    """
-    `table` with the rows whose `on` columns match a row of `rows` taken out, and
-    `rows` added: the real values over the dummy ones of the same technologies and
-    vintages (temporary, with the dummy parameters).
-
-    >>> table = pd.DataFrame({"tech": ["a", "b"], "value": [1, 2]})
-    >>> with_rows_replaced(table, pd.DataFrame({"tech": ["b"], "value": [9]}), ["tech"])
-      tech  value
-    0    a      1
-    1    b      9
-    """
-    replaced = table.merge(
-        rows[on].drop_duplicates(), on=on, how="left", indicator=True
-    )
-    kept = table.loc[(replaced["_merge"] == "left_only").to_numpy()]
-    return pd.concat([kept, rows]).reset_index(drop=True)
-
-
 def offroad_efficiency_notes(ceud_year: int) -> str:
     """Note of the off-road efficiency rows."""
     return (

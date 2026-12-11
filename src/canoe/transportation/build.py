@@ -1,10 +1,9 @@
 # pyright: reportImportCycles=false
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pandas as pd
-from canoe_schema.v4_0 import DataSet
+from canoe_schema.v4_0 import DataSet, OperatorCode
 from loguru import logger
 
 from canoe.common import CANOEModuleOutput, CANOESector, atomic_transaction
@@ -17,7 +16,6 @@ from canoe.common.projections import (
     growth_by_period,
     growth_notes,
 )
-from canoe.common.time_slices import TimeSlice
 
 from .atb_classes import bus_class_weights, medium_heavy_classes, with_bus_weights
 from .demand import (
@@ -27,12 +25,6 @@ from .demand import (
     offroad_activity,
     project_demands,
     projection_years,
-)
-from .dummy_parameters import (
-    dummy_infrastructure_parameters,
-    dummy_notes,
-    dummy_range_shares,
-    dummy_vehicle_parameters,
 )
 from .efficiencies import (
     bus_atb_consumption,
@@ -45,17 +37,35 @@ from .efficiencies import (
     truck_consumption_by_province,
     truck_efficiencies,
     truck_efficiency_notes,
-    with_rows_replaced,
 )
+from .embodied import embodied_emission_notes, embodied_emissions
 from .entities import (
+    InfrastructureParameters,
     TransportationEntities,
+    VehicleParameters,
     build_demand,
     build_infrastructure_technologies,
     build_offroad_energy,
     build_range_group,
     build_vehicle_technologies,
 )
-from .ev_ranges import classify_bev_ratings, omega_range_shares
+from .ev_ranges import (
+    classify_bev_ratings,
+    new_capacity_range_shares,
+    omega_range_shares,
+    range_share_notes,
+)
+from .infrastructure import (
+    alive_periods,
+    charger_capacity_factors,
+    charger_capacity_to_activity,
+    charging_capacity_factors,
+    charging_load_by_time_slice,
+    charging_seasonal_floors,
+    existing_charger_capacity,
+    infrastructure_keys,
+    infrastructure_notes,
+)
 from .infrastructure_costs import (
     infrastructure_fixed_cost_notes,
     infrastructure_fixed_costs,
@@ -91,6 +101,7 @@ from .loaders import (
     dunsky_charger_ports,
     dunsky_port_costs,
     dunsky_port_powers,
+    get_afdc_public_ports,
     get_atb_phev,
     get_atb_vehicles,
     get_bean_maintenance,
@@ -102,7 +113,9 @@ from .loaders import (
     get_gcam_motorcycle_intensity,
     get_gcam_motorcycle_maintenance,
     get_gcam_motorcycle_price,
+    get_greet_vehicle_cycle,
     get_ldv_class_weights,
+    get_manual_charger_parameters,
     get_manual_infrastructure_costs,
     get_manual_lifetimes,
     get_manual_offroad_capital_costs,
@@ -118,6 +131,7 @@ from .loaders import (
     get_nrcan_conventional_ratings,
     get_nrcan_phev_ratings,
     get_omega_sales,
+    get_ramp_charging_load,
     get_regen_intercity_efficiency,
     get_regen_intercity_price,
     get_vehicle_registrations,
@@ -152,6 +166,7 @@ from .stocks import (
     bus_relative_consumption,
     bus_stock,
     existing_road_stock,
+    existing_stock_notes,
     motorcycle_stock,
     mto_age_shares,
     offroad_stock,
@@ -161,6 +176,7 @@ from .stocks import (
 )
 from .survival import class_survival_curves, survival_curves, survival_with_tail
 from .technology_catalog import (
+    Infrastructure,
     TransportClass,
     TransportDemand,
     infrastructure_technologies,
@@ -182,6 +198,12 @@ from .variable_costs import (
     motorcycle_variable_costs,
     variable_cost_notes,
 )
+from .vehicle_keys import (
+    alive_vehicle_periods,
+    input_split_keys,
+    vehicle_keys,
+    with_every_key,
+)
 
 if TYPE_CHECKING:
     from .config import CANOETransportationConfig
@@ -195,17 +217,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
     PJ; capacity in thousand vehicles (road), billion passenger-km or tonne-km per
     year (air, rail, marine), GW (chargers) and PJ/y (H2 stations); costs in M$ of the
     model currency year.
-
-    TEMPORARY (D7): the demands come from the data; every other parameter is still a
-    dummy placeholder (see `dummy_parameters`) until its parameter card (step 4)
-    replaces it.
     """
     logger.info(
         f"Running TRANSPORTATION (high-resolution) sector on {cfg.database_file}...\n"
-    )
-    logger.warning(
-        "Transportation writes DUMMY parameters except the demands (migration step 4, "
-        + "D7): the structure is the goal model's, the values are placeholders"
     )
 
     sector_data_id: DatasetIdentifier = DatasetIdentifier(
@@ -230,9 +244,6 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
 
         # Load and pre-process data sources
         # ----------------------------------
-        # TODO (step 4, card by card): NREL Transportation ATB, NRCan ratings, MTO
-        # vehicle population, StatCan, iZEV, survival sources, OMEGA, GREET, BEAN,
-        # charging profiles, AFDC, manual tables
         ceud = read_ceud_transportation(cfg.data_cache_config)
         road_activity = ceud_road_activity(ceud)
         activity = pd.concat(
@@ -280,11 +291,6 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             car_growth,
         )
 
-        # TODO (step 4): lifetimes, existing stock, utilisation, efficiencies and
-        # PHEV splits, costs, chargers, range shares, embodied emissions from the
-        # sources. Until then, dummy inputs (D7) through the functions the options
-        # drive.
-
         # Lifetimes: classes with a survival curve (cars, light trucks, trucks) take
         # its median (for the vintages without a curve, or every vintage if curves
         # are off); buses the StatCan useful life; the rest the manual table
@@ -302,8 +308,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             )
             for transport_class, curve in source_curves.items()
         }
-        # The chargers' and H2 stations' lifetimes come with the chargers card
-        manual_lifetimes, _ = get_manual_lifetimes(cfg.data_cache_config)
+        manual_lifetimes, infrastructure_lifetime = get_manual_lifetimes(
+            cfg.data_cache_config
+        )
         lifetime = vehicle_lifetimes(
             vehicles,
             cfg.provinces,
@@ -439,27 +446,24 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             extrapolate,
         )
         rpe = cfg.retail_price_equivalent
-        vehicle_parameters = dummy_vehicle_parameters(
-            vehicles,
-            demands,
-            cfg.provinces,
-            cfg.existing_periods,
-            cfg.future_periods,
-            lifetime,
-            survival_curve,
-            existing_stock,
-            (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
-            embodied_emissions=cfg.embodied_emissions is not None,
-        )
-        # Efficiencies: air, rail, marine, buses and motorcycles from data, over the
-        # dummy's rows of the same technologies and vintages
-        dummy_efficiency = vehicle_parameters.efficiency
+        # The rows the vehicle parameters need: every technology's vintages, the new
+        # ones, and the periods each vintage is alive. Each parameter is the rows of
+        # the functions of its classes, checked to fill them (`with_every_key`).
         efficiency_keys = ["region", "transport_class", "powertrain", "vintage"]
+        technology_vintages = vehicle_keys(
+            vehicles, cfg.provinces, existing_stock, cfg.future_periods
+        )
+        new_vintages = technology_vintages.loc[
+            technology_vintages["vintage"].isin(cfg.future_periods)
+        ]
+        alive_vintages = alive_vehicle_periods(
+            technology_vintages, lifetime, survival_curve, cfg.future_periods
+        )
         model_projection_years = projection_years(
             cfg.future_periods, cfg.period_step, cfg.demand_projection_point
         )
         offroad_efficiency = offroad_efficiencies(
-            dummy_efficiency[efficiency_keys],
+            technology_vintages,
             ceud_offroad_intensity(ceud),
             *get_manual_offroad_efficiencies(cfg.data_cache_config),
             cfg.existing_periods,
@@ -486,7 +490,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             *get_atb_phev(cfg.data_cache_config), cfg.atb_efficiency_trajectory
         )
         ldv_efficiency = ldv_efficiencies(
-            dummy_efficiency[efficiency_keys],
+            technology_vintages,
             load,
             class_ratings(
                 pd.concat(
@@ -528,7 +532,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         )
         heavy_weights = with_bus_weights(truck_weights, bus_weights, cfg.provinces)
         truck_efficiency = truck_efficiencies(
-            dummy_efficiency[efficiency_keys],
+            technology_vintages,
             load,
             truck_use.loc[truck_use["series"] != "distance"],
             truck_consumption_by_province(
@@ -540,7 +544,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             model_projection_years,
         )
         road_efficiency = road_efficiencies(
-            dummy_efficiency[efficiency_keys],
+            technology_vintages,
             load,
             road_use.loc[road_use["series"] == "intensity"],
             pd.concat(
@@ -560,20 +564,11 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             base_year,
             model_projection_years,
         )
-        efficiency = with_rows_replaced(
-            with_rows_replaced(
-                with_rows_replaced(
-                    with_rows_replaced(
-                        dummy_efficiency, offroad_efficiency, efficiency_keys
-                    ),
-                    road_efficiency,
-                    efficiency_keys,
-                ),
-                truck_efficiency,
-                efficiency_keys,
-            ),
-            ldv_efficiency,
+        efficiency = with_every_key(
+            technology_vintages,
+            [offroad_efficiency, road_efficiency, truck_efficiency, ldv_efficiency],
             efficiency_keys,
+            "efficiency",
         )
         ldv_prices = ldv_atb_prices(atb, cfg.atb_cost_trajectory, ldv_weights)
         mhdv_atb_prices_by_class = mhdv_prices_by_class(
@@ -589,10 +584,11 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         cims_conversion = currency_conversion_factor(
             *price_basis(offroad_incumbents), cfg.model_currency_year, *currency_tables
         )
-        investment_cost = pd.concat(
+        investment_cost = with_every_key(
+            new_vintages,
             [
                 road_investment_costs(
-                    vehicle_parameters.investment_cost,
+                    new_vintages,
                     ldv_prices,
                     mhdv_atb_prices_by_class,
                     omega_shares,
@@ -603,7 +599,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                     (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
                 ),
                 gcam_regen_investment_costs(
-                    vehicle_parameters.investment_cost,
+                    new_vintages,
                     price_points(motorcycle_prices),
                     price_points(intercity_prices),
                     mhdv_atb_prices_by_class,
@@ -620,7 +616,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                     ),
                 ),
                 offroad_investment_costs(
-                    vehicle_parameters.investment_cost,
+                    new_vintages,
                     offroad_incumbents,
                     faa,
                     offroad_multipliers,
@@ -628,10 +624,11 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                     cims_conversion,
                 ),
             ],
-            ignore_index=True,
+            efficiency_keys,
+            "investment cost",
         )
         base_loads = loads_at(load, base_year)
-        cost_keys = vehicle_parameters.variable_cost
+        cost_keys = alive_vintages
         burnham = get_burnham_ldv_maintenance(cfg.data_cache_config)
         bean = get_bean_maintenance(cfg.data_cache_config)
         motorcycle_maintenance = get_gcam_motorcycle_maintenance(cfg.data_cache_config)
@@ -640,7 +637,8 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             & (road_use["transport_class"] == TransportClass.Motorcycles)
             & (road_use["year"] == base_year)
         ]
-        variable_cost = pd.concat(
+        variable_cost = with_every_key(
+            alive_vintages,
             [
                 ldv_variable_costs(
                     cost_keys,
@@ -710,79 +708,98 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                     ),
                 ),
             ],
-            ignore_index=True,
+            [*efficiency_keys, "period"],
+            "variable cost",
         )
-        # Overwrite the dummy's tables and placeholder notes with the real ones (each
-        # card moves its fields here until the dummy is gone)
-        vehicle_parameters = replace(
-            vehicle_parameters,
+        # Embodied emissions of the new vehicles, if the option is on
+        if cfg.embodied_emissions is not None:
+            embodied_emission = embodied_emissions(
+                new_vintages,
+                get_greet_vehicle_cycle(cfg.data_cache_config),
+                cfg.embodied_emissions.materials,
+                ldv_weights,
+                heavy_weights,
+                omega_shares,
+            )
+            embodied_notes = embodied_emission_notes(cfg.embodied_emissions.materials)
+        else:
+            embodied_emission = pd.DataFrame(
+                columns=[*efficiency_keys, "emission", "value"]
+            )
+            embodied_notes = ""
+        split_years = [
+            min(model_projection_years.values()),
+            max(model_projection_years.values()),
+        ]
+        vehicle_parameters = VehicleParameters(
             efficiency=efficiency,
+            existing_capacity=without_negligible_capacity(
+                existing_stock, cfg.existing_capacity_tolerance
+            ),
+            lifetime=lifetime,
+            capacity_to_activity=capacity_to_activity,
+            capacity_factor=capacity_factor,
+            input_split=phev_input_splits(
+                input_split_keys(vehicles, cfg.provinces, cfg.future_periods),
+                phev_energy,
+                ldv_weights,
+                heavy_weights,
+                omega_shares,
+                split_years,
+            ),
+            investment_cost=investment_cost,
+            variable_cost=variable_cost,
+            embodied_emission=embodied_emission,
+            survival_curve=survival_curve,
             efficiency_notes=offroad_efficiency_notes(base_year)
             + "; "
             + road_efficiency_notes(base_year)
             + "; "
             + truck_efficiency_notes(base_year)
             + "; "
-            + ldv_efficiency_notes(base_year)
-            + "; other road vehicles: "
-            + dummy_notes(),
-            existing_capacity=without_negligible_capacity(
-                vehicle_parameters.existing_capacity, cfg.existing_capacity_tolerance
-            ),
-            input_split=phev_input_splits(
-                vehicle_parameters.input_split,
-                phev_energy,
-                ldv_weights,
-                heavy_weights,
-                omega_shares,
-                [min(model_projection_years.values()), max(model_projection_years.values())],
-            ),
-            input_split_notes=phev_input_split_notes(
-                [min(model_projection_years.values()), max(model_projection_years.values())]
-            ),
-            investment_cost=with_rows_replaced(
-                vehicle_parameters.investment_cost, investment_cost, efficiency_keys
-            ),
-            variable_cost=with_rows_replaced(
-                vehicle_parameters.variable_cost,
-                variable_cost,
-                [*efficiency_keys, "period"],
-            ),
-            variable_cost_notes=variable_cost_notes() + "; " + offroad_variable_cost_notes(),
-            investment_cost_notes=investment_cost_notes(rpe is not None)
-            + "; "
-            + offroad_investment_cost_notes(),
+            + ldv_efficiency_notes(base_year),
+            existing_capacity_notes=existing_stock_notes(base_year),
             lifetime_notes=lifetime_notes(cfg.lifetimes.survival_source),
-            survival_curve_notes=survival_curve_notes(cfg.lifetimes.survival_source),
-            capacity_to_activity=capacity_to_activity,
             capacity_to_activity_notes=capacity_to_activity_notes(),
-            capacity_factor=capacity_factor,
             capacity_factor_notes=capacity_factor_notes(
                 first_period, cfg.beyond_observed_years
             ),
+            input_split_notes=phev_input_split_notes(split_years),
+            investment_cost_notes=investment_cost_notes(rpe is not None)
+            + "; "
+            + offroad_investment_cost_notes(),
+            variable_cost_notes=variable_cost_notes() + "; " + offroad_variable_cost_notes(),
+            embodied_emission_notes=embodied_notes,
+            survival_curve_notes=survival_curve_notes(cfg.lifetimes.survival_source),
         )
-        range_shares = dummy_range_shares(vehicles, cfg.provinces, cfg.future_periods)
-        infrastructure_parameters = dummy_infrastructure_parameters(
-            infrastructure,
-            cfg.provinces,
-            cfg.existing_periods,
-            cfg.future_periods,
-            TimeSlice.all_year() if cfg.chargers.charging_profile is not None else None,
-            cfg.chargers.light_duty_utilisation,
-            cfg.chargers.light_duty_charging_flexibility,
-            cfg.chargers.medium_heavy_duty_utilisation,
+        range_shares = new_capacity_range_shares(
+            vehicles, omega_shares, cfg.provinces, cfg.future_periods
         )
+        # Chargers and H2 stations
         port_costs, station_costs, charger_fixed_ratio = get_manual_infrastructure_costs(
             cfg.data_cache_config
         )
+        charger_efficiency, home_port_shares = get_manual_charger_parameters(
+            cfg.data_cache_config
+        )
         dunsky = read_dunsky_report_cells(cfg.data_cache_config)
+        dunsky_ports = dunsky_charger_ports(dunsky)
+        port_powers = dunsky_port_powers(dunsky)
         port_costs = pd.concat([dunsky_port_costs(dunsky), port_costs], ignore_index=True)
         infrastructure_cost_args = (
-            port_shares(dunsky_charger_ports(dunsky)),
-            dunsky_port_powers(dunsky),
+            port_shares(dunsky_ports),
+            port_powers,
             port_costs,
             station_costs,
         )
+        # the existing medium/heavy-duty port mix is Dunsky's first year's (2025)
+        existing_mhdv_mix = {
+            port: share
+            for (i, port), share in port_shares(
+                dunsky_ports.loc[dunsky_ports["year"] == dunsky_ports["year"].min()]
+            ).items()
+            if i == Infrastructure.MediumHeavyDutyChargers
+        }
         infrastructure_conversions = {
             basis: currency_conversion_factor(*basis, cfg.model_currency_year, *currency_tables)
             for basis in {
@@ -790,37 +807,93 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 *zip(station_costs["currency"], station_costs["currency_year"].astype(int)),
             }
         }
-        infrastructure_keys = ["region", "infrastructure", "vintage"]
-        infrastructure_parameters = replace(
-            infrastructure_parameters,
+        keys = infrastructure_keys(
+            infrastructure, cfg.provinces, cfg.existing_periods, cfg.future_periods
+        )
+        charging_profile = (
+            None
+            if cfg.chargers.charging_profile is None
+            else charging_capacity_factors(
+                charging_load_by_time_slice(
+                    get_ramp_charging_load(cfg.data_cache_config, cfg.chargers.charging_profile),
+                    cfg.provinces,
+                ),
+                cfg.chargers.light_duty_utilisation,
+            )
+        )
+        floors = (
+            pd.DataFrame(columns=["region", "season", "factor"])
+            if charging_profile is None
+            else charging_seasonal_floors(
+                charging_profile, cfg.chargers.light_duty_charging_flexibility
+            )
+        )
+        notes = infrastructure_notes()
+        infrastructure_parameters = InfrastructureParameters(
+            efficiency=keys.merge(charger_efficiency, on="infrastructure"),
             existing_capacity=without_negligible_capacity(
-                infrastructure_parameters.existing_capacity,
+                existing_charger_capacity(
+                    existing_stock.groupby(
+                        ["region", "transport_class", "powertrain"], as_index=False
+                    )["capacity"].sum(),
+                    get_afdc_public_ports(cfg.data_cache_config),
+                    home_port_shares,
+                    existing_mhdv_mix,
+                    port_powers,
+                    {
+                        Infrastructure.LightDutyChargers: cfg.chargers.light_duty_evs_per_port,
+                        Infrastructure.MediumHeavyDutyChargers: cfg.chargers.medium_heavy_duty_evs_per_port,
+                    },
+                    first_period,
+                    cfg.existing_periods[-1],
+                ),
                 cfg.existing_capacity_tolerance,
             ),
-            investment_cost=with_rows_replaced(
-                infrastructure_parameters.investment_cost,
-                infrastructure_investment_costs(
-                    infrastructure_parameters.investment_cost,
-                    *infrastructure_cost_args,
-                    infrastructure_conversions,
-                    model_projection_years,
-                ),
-                infrastructure_keys,
+            lifetime=pd.DataFrame(
+                [
+                    (region, r.infrastructure, r.lifetime)
+                    for region in cfg.provinces
+                    for r in infrastructure_lifetime.itertuples()
+                ],
+                columns=["region", "infrastructure", "lifetime"],
             ),
+            capacity_to_activity=charger_capacity_to_activity(cfg.provinces),
+            capacity_factor=charger_capacity_factors(
+                cfg.provinces,
+                cfg.chargers.light_duty_utilisation,
+                cfg.chargers.medium_heavy_duty_utilisation,
+                with_profile=charging_profile is not None,
+            ),
+            seasonal_capacity_factor=pd.DataFrame(
+                [
+                    (r.region, Infrastructure.LightDutyChargers, r.season, OperatorCode.GE, r.factor)
+                    for r in floors.itertuples()
+                ],
+                columns=["region", "infrastructure", "season", "operator", "factor"],
+            ),
+            charging_profile=charging_profile,
+            investment_cost=infrastructure_investment_costs(
+                keys,
+                *infrastructure_cost_args,
+                infrastructure_conversions,
+                model_projection_years,
+            ),
+            fixed_cost=infrastructure_fixed_costs(
+                alive_periods(keys, infrastructure_lifetime, cfg.future_periods),
+                *infrastructure_cost_args,
+                charger_fixed_ratio,
+                infrastructure_conversions,
+                cfg.existing_periods,
+                first_period,
+                model_projection_years,
+            ),
+            efficiency_notes=notes["efficiency"],
+            existing_capacity_notes=notes["existing_capacity"],
+            lifetime_notes=notes["lifetime"],
+            capacity_to_activity_notes=notes["capacity_to_activity"],
+            capacity_factor_notes=notes["capacity_factor"],
+            charging_profile_notes=notes["charging_profile"],
             investment_cost_notes=infrastructure_investment_cost_notes(),
-            fixed_cost=with_rows_replaced(
-                infrastructure_parameters.fixed_cost,
-                infrastructure_fixed_costs(
-                    infrastructure_parameters.fixed_cost,
-                    *infrastructure_cost_args,
-                    charger_fixed_ratio,
-                    infrastructure_conversions,
-                    cfg.existing_periods,
-                    first_period,
-                    model_projection_years,
-                ),
-                [*infrastructure_keys, "period"],
-            ),
             fixed_cost_notes=infrastructure_fixed_cost_notes(charger_fixed_ratio),
         )
 
@@ -892,7 +965,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 range_shares,
                 vehicle_entities,
                 cfg.future_periods,
-                dummy_notes(),
+                range_share_notes(),
                 sector_data_id,
             )
             for range_group in range_groups(cfg.range_representation)

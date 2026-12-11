@@ -9,13 +9,14 @@ layout.
 """
 
 import re
+from datetime import timedelta, timezone
 from importlib.resources import files
 from pathlib import Path
 
 import pandas as pd
 from loguru import logger
 
-from canoe.common import CANOEProvince, GoldConnectorConfig
+from canoe.common import CANOEEmission, CANOEProvince, GoldConnectorConfig
 
 from .technology_catalog import (
     Infrastructure,
@@ -1832,6 +1833,8 @@ def get_manual_infrastructure_costs(
         "ldv": Infrastructure.LightDutyH2Stations,
         "mhdv": Infrastructure.MediumHeavyDutyH2Stations,
     }
+    # not costs: utilisations are options (`[chargers]`), the others are read by
+    # `get_manual_charger_parameters`
     IGNORED = {
         "max_annual_utilization",
         "existing_private_L1_share",
@@ -1875,6 +1878,180 @@ def get_manual_infrastructure_costs(
             columns=["infrastructure", "investment", "fixed", "currency", "currency_year"],
         ),
         ratios[0],
+    )
+
+
+def get_manual_charger_parameters(
+    cache_config: GoldConnectorConfig,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    """
+    Efficiencies and existing home port shares of the previous module's reviewed
+    table of charger and H2 station parameters (`transport_manual_chargers`, see
+    `get_manual_infrastructure_costs`): light-duty chargers 0.95 and medium/heavy-duty
+    0.8 (ICCT EV and HDV CHARGE v1.2), H2 stations 0.995 (IEA The Future of Hydrogen
+    2019, distribution), and the shares of L1 and L2 among existing home chargers
+    (Pollution Probe & Mobility Futures Lab survey of EV owners).
+
+    Returns the efficiencies (columns `infrastructure`, `efficiency`, all four) and
+    the home port shares by port type ("L1", "L2").
+
+    Raises
+    ------
+    ValueError
+        If the table has a row unknown here, or misses one of these.
+    """
+    EFFICIENCIES = {
+        ("charger", "ldv"): [Infrastructure.LightDutyChargers],
+        ("charger", "mhdv"): [Infrastructure.MediumHeavyDutyChargers],
+        ("h2_refuel", "all"): [
+            Infrastructure.LightDutyH2Stations,
+            Infrastructure.MediumHeavyDutyH2Stations,
+        ],
+    }
+    SHARES = {"existing_private_L1_share": "L1", "existing_private_L2_share": "L2"}
+    # utilisations are options (`[chargers]`); costs are read by
+    # `get_manual_infrastructure_costs`
+    IGNORED = {
+        "max_annual_utilization",
+        "L1_capex",
+        "fixed_to_capex_ratio",
+        "capex_per_PJ_year",
+        "fixed_cost_per_PJ_year",
+    }
+    logger.debug("Loading cached manual charger parameters")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "transport_manual_chargers"))
+    efficiencies = []
+    shares = {}
+    for row in raw.itertuples():
+        if row.parameter in IGNORED:
+            continue
+        if row.parameter == "efficiency" and (row.category, row.sub_category) in EFFICIENCIES:
+            efficiencies.extend(
+                (i, float(row.value)) for i in EFFICIENCIES[(row.category, row.sub_category)]
+            )
+        elif row.parameter in SHARES and (row.category, row.sub_category) == ("charger", "ldv"):
+            shares[SHARES[row.parameter]] = float(row.value)
+        else:
+            raise ValueError(
+                f"Manual chargers: unknown row {row.category} {row.sub_category} {row.parameter}"
+            )
+    if len(efficiencies) != len(Infrastructure) or set(shares) != set(SHARES.values()):
+        raise ValueError("Manual chargers: missing efficiencies or home port shares")
+    return pd.DataFrame(efficiencies, columns=["infrastructure", "efficiency"]), shares
+
+
+def get_afdc_public_ports(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Public charging ports open on 2025-12-31 by province, from the NREL Alternative
+    Fuels Data Center station locator (cached as `afdc_stations_public_2025_12_31`;
+    the light-duty public chargers, as the newer previous-module revision took them
+    instead of the Transport Canada dashboard). The territories are not modelled
+    and are left out.
+
+    Returns columns `region`, `port` ("L1", "L2", "DCFC") and `ports`.
+
+    Raises
+    ------
+    ValueError
+        If a station is not public, open and electric, or a region is unknown.
+    """
+    TERRITORIES = {"YT", "NT", "NU"}
+    PORTS = {"level_1_ports": "L1", "level_2_ports": "L2", "dc_fast_ports": "DCFC"}
+    logger.debug("Loading cached NREL AFDC public charging stations")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "afdc_stations_public_2025_12_31"))
+    if (
+        set(raw["access_code"]) != {"public"}
+        or set(raw["status_code"]) != {"E"}
+        or set(raw["fuel_type_code"]) != {"ELEC"}
+    ):
+        raise ValueError("AFDC public stations: not all public, open and electric")
+    stations = raw.loc[~raw["region_code"].isin(list(TERRITORIES))]
+    regions = [CANOEProvince(code) for code in stations["region_code"]]  # raises if unknown
+    counts = stations[list(PORTS)].fillna(0).astype(float).groupby(regions).sum()
+    return (
+        counts.rename(columns=PORTS)
+        .rename_axis("region")
+        .reset_index()
+        .melt(id_vars="region", var_name="port", value_name="ports")
+    )
+
+
+def get_ramp_charging_load(cache_config: GoldConnectorConfig, survey: str) -> pd.DataFrame:
+    """
+    Charging load of a fleet of light-duty BEVs simulated with RAMP-mobility for
+    Ontario with 2018 weather (revision ontario-2018-corrected-soc-weather-v1),
+    whose trips come from a travel survey: "nhts" (US NHTS 2022, cached as
+    `ramp_profiles_nhts2022`) or "tts" (Ontario GGH Transportation Tomorrow Survey
+    2016, `ramp_profiles_tts2016`). Uncontrolled charging: vehicles charge when they
+    park (the day and night strategies, smart charging, are not used).
+
+    The minutes (kW, UTC) are averaged by hour in Eastern Standard Time (UTC-5, no
+    daylight saving, as the other sectors' hourly data), over the 8760 hours of 2018.
+
+    Returns columns `hour` (0 to 8759) and `load` (kW).
+
+    Raises
+    ------
+    ValueError
+        If the survey is unknown, or the load misses an hour of 2018.
+    """
+    DATASETS = {"nhts": "ramp_profiles_nhts2022", "tts": "ramp_profiles_tts2016"}
+    if survey not in DATASETS:
+        raise ValueError(f"RAMP: unknown survey {survey}")
+    logger.debug(f"Loading cached RAMP charging profile ({survey})")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, DATASETS[survey]))
+    est = timezone(timedelta(hours=-5), "EST")
+    local = raw["timestamp_utc"].dt.tz_convert(est)
+    in_year = raw.assign(hour=local.dt.floor("h")).loc[(local.dt.year == 2018).to_numpy()]
+    hourly = in_year.groupby("hour")["charging_kw_uncontrolled"].mean()
+    if len(hourly) != 8760 or hourly.isna().any():
+        raise ValueError(f"RAMP {survey}: not every hour of 2018 has a load")
+    return pd.DataFrame({"hour": range(8760), "load": hourly.to_numpy()})
+
+
+def get_greet_vehicle_cycle(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+    """
+    Vehicle-cycle emissions of building a vehicle (materials, assembly, batteries; no
+    end-of-life credits), ANL R&D GREET 2025 Rev.1 solved for 2025 (cached as
+    `greet_vehicle_cycle_gases`): light-duty cars, SUVs and pickups by material
+    (conventional, lightweight) and medium/heavy trucks (Class 6 pick-up and delivery,
+    Class 8 day-cab and sleeper-cab), for each GREET powertrain (icev, hev, phev, bev,
+    fcev) and electric range (miles; 0 for those without one).
+
+    The cache solved GREET once per range combination, so a case repeats in several
+    runs; the repeats are kept once (and must agree).
+
+    Returns columns `family` ("ldv", "mhdv"), `vehicle_class`, `powertrain`,
+    `materials` ("conventional", "lightweight"; "none" for trucks), `range_miles`,
+    `emission` (`CANOEEmission`) and `value` (grams per vehicle).
+
+    Raises
+    ------
+    ValueError
+        If a gas or unit is unknown here, or repeats of a case differ.
+    """
+    GASES = {"CO2": CANOEEmission.CO2, "CH4": CANOEEmission.CH4, "N2O": CANOEEmission.N2O}
+    logger.debug("Loading cached GREET vehicle-cycle emissions")
+    raw = pd.read_parquet(cached_dataset_path(cache_config, "greet_vehicle_cycle_gases"))
+    if set(raw["source_units"]) != {"g/vehicle-lifetime"} or not set(raw["gas_label"]) <= set(GASES):
+        raise ValueError(
+            f"GREET: unknown units {set(raw['source_units'])} or gases {set(raw['gas_label'])}"
+        )
+    key = ["family", "vehicle_class", "powertrain", "materials", "range_miles", "gas_label"]
+    spread = raw.groupby(key)["source_value"].agg(["min", "max"])
+    if not (spread["max"] - spread["min"] <= 1e-9 * spread["max"].abs()).all():
+        raise ValueError("GREET: repeats of a case differ")
+    cases = raw.drop_duplicates(key)
+    return pd.DataFrame(
+        {
+            "family": cases["family"].to_numpy(),
+            "vehicle_class": cases["vehicle_class"].to_numpy(),
+            "powertrain": cases["powertrain"].to_numpy(),
+            "materials": cases["materials"].to_numpy(),
+            "range_miles": cases["range_miles"].astype(int).to_numpy(),
+            "emission": pd.Series([GASES[g] for g in cases["gas_label"]], dtype=object),
+            "value": cases["source_value"].astype(float).to_numpy(),
+        }
     )
 
 

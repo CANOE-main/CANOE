@@ -18,6 +18,19 @@ from .demand import extend_beyond_observed
 from .technology_catalog import Powertrain, TransportClass
 
 
+def existing_stock_notes(ceud_year: int) -> str:
+    """Note of the existing capacity rows of the vehicles."""
+    return (
+        f"NRCan CEUD {ceud_year} stock. Cars, light, medium and heavy trucks: yearly "
+        + "sales times the survival curve, scaled to the stock, split by powertrain "
+        + "with StatCan new registrations (light-duty) and vehicle registrations "
+        + "(medium trucks), heavy trucks diesel; motorcycles and buses: MTO Report 5 "
+        + "age shares (Ontario), buses split by fuel with CEUD energy; air, rail and "
+        + "marine: yearly service (CEUD energy over intensity) in linear-retirement "
+        + "cohorts. Grouped into the existing vintages"
+    )
+
+
 def without_negligible_capacity(
     capacity: pd.DataFrame, tolerance: float
 ) -> pd.DataFrame:
