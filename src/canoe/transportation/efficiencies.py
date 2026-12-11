@@ -287,9 +287,14 @@ def atb_energy_per_km(
     7.9
     """
     hhv = {"diesel": 38.59941622386618, "gasoline": 33.568202923012876}  # MJ per litre
-    wh_per_gallon_equivalent = {"diesel": 37945.66929133858, "gasoline": 33700.0}  # Wh per gallon eq.
+    wh_per_gallon_equivalent = {
+        "diesel": 37945.66929133858,
+        "gasoline": 33700.0,
+    }  # Wh per gallon eq.
     per_gallon = (
-        wh_per_gallon_equivalent[fuel] * 0.0036 if battery_electric else hhv[fuel] * 3.785411784
+        wh_per_gallon_equivalent[fuel] * 0.0036
+        if battery_electric
+        else hhv[fuel] * 3.785411784
     )
     return per_gallon / miles_per_gallon_equivalent / 1.609344
 
@@ -330,11 +335,13 @@ def bus_atb_consumption(
     ValueError
         If a class lacks a powertrain in a year the others have.
     """
-    proxies = {Powertrain.Diesel: [
-        Powertrain.Diesel,
-        Powertrain.Gasoline,
-        Powertrain.CompressedNaturalGas,
-    ]}
+    proxies = {
+        Powertrain.Diesel: [
+            Powertrain.Diesel,
+            Powertrain.Gasoline,
+            Powertrain.CompressedNaturalGas,
+        ]
+    }
     economy = atb.loc[
         (atb["trajectory"] == trajectory)
         & (atb["metric"] == "fuel_economy")
@@ -674,7 +681,9 @@ def haul_shares(
             "long_haul": float(heavy.loc[mine & ~regional, "tonne_km"].sum()),
         }
         if min(tonne_km.values()) <= 0:
-            raise ValueError(f"No regional and long-haul heavy trucking in {province.short()}")
+            raise ValueError(
+                f"No regional and long-haul heavy trucking in {province.short()}"
+            )
         total = sum(tonne_km.values())
         shares[province] = {haul: value / total for haul, value in tonne_km.items()}
     return shares
@@ -852,7 +861,8 @@ def truck_year(
     year_used = min(year, base_year)
     fuel = (
         "gasoline"
-        if powertrain == Powertrain.Gasoline and transport_class == TransportClass.MediumTrucks
+        if powertrain == Powertrain.Gasoline
+        and transport_class == TransportClass.MediumTrucks
         else "diesel"
     )
     own = Powertrain.Gasoline if fuel == "gasoline" else Powertrain.Diesel
@@ -881,7 +891,9 @@ def truck_efficiencies(
     keys: pd.DataFrame,
     load: pd.DataFrame,
     fuel_use: pd.DataFrame,
-    consumption: dict[tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]],
+    consumption: dict[
+        tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]
+    ],
     existing_periods: list[int],
     reference_year: int,
     base_year: int,
@@ -917,7 +929,9 @@ def truck_efficiencies(
         for region, rows in load.groupby("region")
     }
     fuels = {
-        region: {(r.transport_class, r.series, r.year): r.value for r in rows.itertuples()}
+        region: {
+            (r.transport_class, r.series, r.year): r.value for r in rows.itertuples()
+        }
         for region, rows in fuel_use.groupby("region")
     }
     efficiencies: list[float] = []

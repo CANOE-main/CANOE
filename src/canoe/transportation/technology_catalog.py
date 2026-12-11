@@ -242,9 +242,11 @@ class Powertrain(StrEnum):
         >>> Powertrain.DieselPlugInHybrid.is_battery_electric()
         False
         """
-        return self == Powertrain.BatteryElectric or (
-            self.range_family() == Powertrain.BatteryElectric
-        ) or self == Powertrain.BatteryElectricArchetype
+        return (
+            self == Powertrain.BatteryElectric
+            or (self.range_family() == Powertrain.BatteryElectric)
+            or self == Powertrain.BatteryElectricArchetype
+        )
 
     def is_plug_in_hybrid(self) -> bool:
         """Plug-in hybrid electric vehicle."""

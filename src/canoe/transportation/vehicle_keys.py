@@ -27,7 +27,9 @@ def vehicle_keys(
     """
     stocked: dict[tuple, list[int]] = {}
     for r in existing_stock.itertuples():
-        stocked.setdefault((r.region, r.transport_class, r.powertrain), []).append(int(r.vintage))
+        stocked.setdefault((r.region, r.transport_class, r.powertrain), []).append(
+            int(r.vintage)
+        )
     return pd.DataFrame(
         [
             (region, t.transport_class, t.powertrain, vintage)

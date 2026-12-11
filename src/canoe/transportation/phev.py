@@ -10,7 +10,6 @@ fuel (1 - UF) × the CS one (plus any fuel the CD mode burns, for NRCan ratings)
 energy of both adds at the HHV of the fuel and 3.6 MJ per kWh.
 """
 
-
 import numpy as np
 import pandas as pd
 
@@ -67,12 +66,16 @@ def atb_phev_energy(
             uf = float(matched.iloc[0])
             contribution = [row.arb_share, row.epa55_share, row.epa65_share]
             if abs(sum(contribution) - 1) > 1e-6:
-                raise ValueError(f"ATB cycle contributions of {row.vehicle_class} do not sum to 1")
+                raise ValueError(
+                    f"ATB cycle contributions of {row.vehicle_class} do not sum to 1"
+                )
             economy = 1 / sum(
-                w / cs for w, cs in zip(contribution, [row.arb_cs, row.epa55_cs, row.epa65_cs])
+                w / cs
+                for w, cs in zip(contribution, [row.arb_cs, row.epa55_cs, row.epa65_cs])
             )
             electricity = sum(
-                w * cd for w, cd in zip(contribution, [row.arb_cd, row.epa55_cd, row.epa65_cd])
+                w * cd
+                for w, cd in zip(contribution, [row.arb_cd, row.epa55_cd, row.epa65_cd])
             )
         results.append(
             (
@@ -193,7 +196,9 @@ def bus_phev_consumption(
     )
 
 
-def electricity_share(by_year: dict[int, tuple[float, float]], years: list[int]) -> float:
+def electricity_share(
+    by_year: dict[int, tuple[float, float]], years: list[int]
+) -> float:
     """
     Share of the energy of a plug-in hybrid that is electricity, over the horizon: the
     mean over `years` of the electricity over the total of each (a split that stays the
@@ -249,7 +254,9 @@ def classify_phev_ratings(
     rows["powertrain"] = [range_bucket("PHEV", km / MILE) for km in rows["range"]]
     missing = set(rows["powertrain"]) - set(utility_factor)
     if missing:
-        raise ValueError(f"No ATB utility factor for {sorted(p.value for p in missing)}")
+        raise ValueError(
+            f"No ATB utility factor for {sorted(p.value for p in missing)}"
+        )
     if set(rows["fuel"]) - {"gasoline"}:
         raise ValueError("NRCan plug-in hybrid with a fuel other than gasoline")
     uf = rows["powertrain"].map(utility_factor)

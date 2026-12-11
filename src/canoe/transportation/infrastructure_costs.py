@@ -105,7 +105,9 @@ def charger_cost(
         basis = (str(mine["currency"].iloc[0]), int(mine["currency_year"].iloc[0]))
         expense += share * step_value(mine, "cost", year) * conversions[basis]
         power += share * step_value(
-            powers.loc[(powers["infrastructure"] == i) & (powers["port"] == port)], "power", year
+            powers.loc[(powers["infrastructure"] == i) & (powers["port"] == port)],
+            "power",
+            year,
         )
     return expense / power
 
@@ -139,7 +141,12 @@ def infrastructure_investment_costs(
             cost = station_cost(stations, r.infrastructure, "investment", conversions)
         else:
             cost = charger_cost(
-                r.infrastructure, projection_years[r.vintage], shares, powers, port_costs, conversions
+                r.infrastructure,
+                projection_years[r.vintage],
+                shares,
+                powers,
+                port_costs,
+                conversions,
             )
         rows.append((r.region, r.infrastructure, r.vintage, cost))
     return pd.DataFrame(rows, columns=["region", "infrastructure", "vintage", "cost"])
@@ -154,7 +161,10 @@ def station_cost(
     """The `investment` or `fixed` cost of an H2 station in the model currency (see
     `loaders.get_manual_infrastructure_costs`)."""
     row = stations.loc[stations["infrastructure"] == infrastructure].iloc[0]
-    return float(row[column]) * conversions[(str(row["currency"]), int(row["currency_year"]))]
+    return (
+        float(row[column])
+        * conversions[(str(row["currency"]), int(row["currency_year"]))]
+    )
 
 
 def infrastructure_fixed_costs(
@@ -187,12 +197,16 @@ def infrastructure_fixed_costs(
         if r.infrastructure.input_fuel() == CANOEFuel.Hydrogen:
             cost = station_cost(stations, r.infrastructure, "fixed", conversions)
         else:
-            last = vintage_last_year(r.vintage, existing_periods, reference_year, projection_years)
+            last = vintage_last_year(
+                r.vintage, existing_periods, reference_year, projection_years
+            )
             cost = fixed_ratio * charger_cost(
                 r.infrastructure, last, shares, powers, port_costs, conversions
             )
         rows.append((r.region, r.infrastructure, r.vintage, r.period, cost))
-    return pd.DataFrame(rows, columns=["region", "infrastructure", "vintage", "period", "cost"])
+    return pd.DataFrame(
+        rows, columns=["region", "infrastructure", "vintage", "period", "cost"]
+    )
 
 
 def infrastructure_investment_cost_notes() -> str:

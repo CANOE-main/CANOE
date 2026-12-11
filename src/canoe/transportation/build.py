@@ -504,7 +504,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                             get_nrcan_conventional_ratings(cfg.data_cache_config),
                             get_epa_propulsion(cfg.data_cache_config),
                         ),
-                        classify_bev_ratings(get_nrcan_bev_ratings(cfg.data_cache_config)),
+                        classify_bev_ratings(
+                            get_nrcan_bev_ratings(cfg.data_cache_config)
+                        ),
                         classify_phev_ratings(
                             get_nrcan_phev_ratings(cfg.data_cache_config),
                             ldv_utility_factors(phev_energy),
@@ -517,7 +519,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 **ldv_atb_consumption(atb, cfg.atb_efficiency_trajectory, ldv_weights),
                 **{
                     key: total
-                    for key, (total, _) in ldv_phev_atb(phev_energy, ldv_weights).items()
+                    for key, (total, _) in ldv_phev_atb(
+                        phev_energy, ldv_weights
+                    ).items()
                 },
             },
             cohort_weights(cohorts, road_shares),
@@ -601,7 +605,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                     currency_conversion_factor(
                         *atb_price_basis(atb), cfg.model_currency_year, *currency_tables
                     ),
-                    (rpe.light_duty, rpe.medium_heavy_duty) if rpe is not None else None,
+                    (rpe.light_duty, rpe.medium_heavy_duty)
+                    if rpe is not None
+                    else None,
                 ),
                 gcam_regen_investment_costs(
                     new_vintages,
@@ -656,7 +662,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                     first_period,
                     model_projection_years,
                     currency_conversion_factor(
-                        *price_basis(burnham[0]), cfg.model_currency_year, *currency_tables
+                        *price_basis(burnham[0]),
+                        cfg.model_currency_year,
+                        *currency_tables,
                     ),
                 ),
                 mhdv_variable_costs(
@@ -672,10 +680,14 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                     model_projection_years,
                     (
                         currency_conversion_factor(
-                            *price_basis(bean), cfg.model_currency_year, *currency_tables
+                            *price_basis(bean),
+                            cfg.model_currency_year,
+                            *currency_tables,
                         ),
                         currency_conversion_factor(
-                            *atb_price_basis(atb), cfg.model_currency_year, *currency_tables
+                            *atb_price_basis(atb),
+                            cfg.model_currency_year,
+                            *currency_tables,
                         ),
                         currency_conversion_factor(
                             *price_basis(intercity_prices),
@@ -701,7 +713,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
                 motorcycle_variable_costs(
                     cost_keys,
                     price_points(motorcycle_maintenance),
-                    dict(zip(motorcycle_distance["region"], motorcycle_distance["value"])),
+                    dict(
+                        zip(motorcycle_distance["region"], motorcycle_distance["value"])
+                    ),
                     base_loads,
                     cfg.existing_periods,
                     first_period,
@@ -771,7 +785,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             investment_cost_notes=investment_cost_notes(rpe is not None)
             + "; "
             + offroad_investment_cost_notes(),
-            variable_cost_notes=variable_cost_notes() + "; " + offroad_variable_cost_notes(),
+            variable_cost_notes=variable_cost_notes()
+            + "; "
+            + offroad_variable_cost_notes(),
             embodied_emission_notes=embodied_notes,
             survival_curve_notes=survival_curve_notes(cfg.lifetimes.survival_source),
         )
@@ -779,8 +795,8 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             vehicles, omega_shares, cfg.provinces, cfg.future_periods
         )
         # Chargers and H2 stations
-        port_costs, station_costs, charger_fixed_ratio = get_manual_infrastructure_costs(
-            cfg.data_cache_config
+        port_costs, station_costs, charger_fixed_ratio = (
+            get_manual_infrastructure_costs(cfg.data_cache_config)
         )
         charger_efficiency, home_port_shares = get_manual_charger_parameters(
             cfg.data_cache_config
@@ -788,7 +804,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         dunsky = read_dunsky_report_cells(cfg.data_cache_config)
         dunsky_ports = dunsky_charger_ports(dunsky)
         port_powers = dunsky_port_powers(dunsky)
-        port_costs = pd.concat([dunsky_port_costs(dunsky), port_costs], ignore_index=True)
+        port_costs = pd.concat(
+            [dunsky_port_costs(dunsky), port_costs], ignore_index=True
+        )
         infrastructure_cost_args = (
             port_shares(dunsky_ports),
             port_powers,
@@ -804,10 +822,15 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             if i == Infrastructure.MediumHeavyDutyChargers
         }
         infrastructure_conversions = {
-            basis: currency_conversion_factor(*basis, cfg.model_currency_year, *currency_tables)
+            basis: currency_conversion_factor(
+                *basis, cfg.model_currency_year, *currency_tables
+            )
             for basis in {
                 *zip(port_costs["currency"], port_costs["currency_year"].astype(int)),
-                *zip(station_costs["currency"], station_costs["currency_year"].astype(int)),
+                *zip(
+                    station_costs["currency"],
+                    station_costs["currency_year"].astype(int),
+                ),
             }
         }
         keys = infrastructure_keys(
@@ -818,7 +841,9 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             if cfg.chargers.charging_profile is None
             else charging_capacity_factors(
                 charging_load_by_time_slice(
-                    get_ramp_charging_load(cfg.data_cache_config, cfg.chargers.charging_profile),
+                    get_ramp_charging_load(
+                        cfg.data_cache_config, cfg.chargers.charging_profile
+                    ),
                     cfg.provinces,
                 ),
                 cfg.chargers.light_duty_utilisation,
@@ -869,7 +894,13 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             ),
             seasonal_capacity_factor=pd.DataFrame(
                 [
-                    (r.region, Infrastructure.LightDutyChargers, r.season, OperatorCode.GE, r.factor)
+                    (
+                        r.region,
+                        Infrastructure.LightDutyChargers,
+                        r.season,
+                        OperatorCode.GE,
+                        r.factor,
+                    )
                     for r in floors.itertuples()
                 ],
                 columns=["region", "infrastructure", "season", "operator", "factor"],

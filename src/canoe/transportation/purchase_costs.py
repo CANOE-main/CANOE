@@ -161,14 +161,18 @@ def ldv_price(
 ) -> float | None:
     """The price of a light-duty powertrain of a CEUD class in `year` (`price_at`),
     or None if the ATB has none."""
-    points = {y: v for (m, t, y), v in prices.items() if m == market and t == powertrain}
+    points = {
+        y: v for (m, t, y), v in prices.items() if m == market and t == powertrain
+    }
     return price_at(points, year) if points else None
 
 
 def road_investment_costs(
     keys: pd.DataFrame,
     ldv_prices: dict[tuple[str, Powertrain, int], float],
-    mhdv_prices: dict[tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]],
+    mhdv_prices: dict[
+        tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]
+    ],
     range_shares: dict[tuple[str, str], dict[Powertrain, float]],
     projection_years: dict[int, int],
     conversion: float,
@@ -226,7 +230,9 @@ def road_investment_costs(
                 if price is None:
                     continue
         elif (r.region, c) in mhdv_prices:
-            points = {y: v for (t, y), v in mhdv_prices[(r.region, c)].items() if t == p}
+            points = {
+                y: v for (t, y), v in mhdv_prices[(r.region, c)].items() if t == p
+            }
             if not points:
                 continue
             price = price_at(points, year)
@@ -296,9 +302,7 @@ def intercity_price(
         if diesel is None or not all(atb.values()):
             return None
         return (
-            diesel
-            * price_at(atb[P.DieselHybrid], year)
-            / price_at(atb[P.Diesel], year)
+            diesel * price_at(atb[P.DieselHybrid], year) / price_at(atb[P.Diesel], year)
         )
     source = P.Diesel if powertrain == P.Gasoline else powertrain
     if source not in intercity:
@@ -310,7 +314,9 @@ def gcam_regen_investment_costs(
     keys: pd.DataFrame,
     motorcycle: dict[Powertrain, dict[int, float]],
     intercity: dict[Powertrain, dict[int, float]],
-    mhdv_prices: dict[tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]],
+    mhdv_prices: dict[
+        tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]
+    ],
     projection_years: dict[int, int],
     motorcycle_conversion: float,
     intercity_conversion: float,

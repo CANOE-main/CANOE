@@ -1102,7 +1102,9 @@ def get_burnham_ldv_maintenance(
     joined = multipliers.merge(maintenance, on="vehicle_powertrain")
     unknown = sorted(set(joined["vehicle_powertrain"]) - set(labels))
     if unknown or len(joined) != len(multipliers):
-        raise ValueError(f"Burnham maintenance: unknown or unmatched powertrains {unknown}")
+        raise ValueError(
+            f"Burnham maintenance: unknown or unmatched powertrains {unknown}"
+        )
     powertrains = pd.DataFrame(
         [
             (p, float(multiplier), float(cost))
@@ -1119,7 +1121,9 @@ def get_burnham_ldv_maintenance(
         pd.DataFrame(
             {
                 "age": baseline["year_index"].astype(int).to_numpy(),
-                "value": baseline["baseline_repair_cost($/mi)"].astype(float).to_numpy(),
+                "value": baseline["baseline_repair_cost($/mi)"]
+                .astype(float)
+                .to_numpy(),
                 "currency": "USD",
                 "currency_year": year,
             }
@@ -1186,7 +1190,9 @@ def get_bean_maintenance(cache_config: GoldConnectorConfig) -> pd.DataFrame:
         set(raw["coefficient_key"]) - set(coefficients),
     )
     if any(unknown):
-        raise ValueError(f"ANL BEAN: unknown classes, powertrains, coefficients {unknown}")
+        raise ValueError(
+            f"ANL BEAN: unknown classes, powertrains, coefficients {unknown}"
+        )
     rows = raw.loc[raw["vehicle_powertrain"] != "ISG"]
     rows = pd.DataFrame(
         {
@@ -1201,7 +1207,9 @@ def get_bean_maintenance(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     if (rows.groupby(keys)["value"].nunique() > 1).any():
         raise ValueError("ANL BEAN: day cabs with different coefficients")
     table = rows.drop_duplicates(keys).pivot(
-        index=["gvwr_class", "vocation", "powertrain"], columns="coefficient", values="value"
+        index=["gvwr_class", "vocation", "powertrain"],
+        columns="coefficient",
+        values="value",
     )
     return table.reset_index().assign(currency="USD", currency_year=2020)
 
@@ -1436,7 +1444,9 @@ def get_manual_offroad_capital_costs(
     MULTIPLIERS = {"diesel_relative_cost_invest", "mdo_relative_cost_invest"}
     END_YEARS = {"all": float("nan"), "through_2035": 2035.0, "through_2050": 2050.0}
     logger.debug("Loading cached manual off-road capital costs")
-    raw = pd.read_parquet(cached_dataset_path(cache_config, "transport_manual_cost_invest"))
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "transport_manual_cost_invest")
+    )
     costs: dict[tuple[TransportClass, Powertrain], dict[str, object]] = {}
     multipliers: list[tuple[TransportClass, Powertrain, float, float]] = []
     for row in raw.itertuples():
@@ -1460,7 +1470,9 @@ def get_manual_offroad_capital_costs(
             )
         elif row.parameter == "service_output":
             if row.unit not in SERVICE_UNITS:
-                raise ValueError(f"Manual capital costs: unknown service unit {row.unit}")
+                raise ValueError(
+                    f"Manual capital costs: unknown service unit {row.unit}"
+                )
             costs.setdefault(key, {})["yearly_service"] = float(row.value)
         elif row.parameter in MULTIPLIERS:
             multipliers.append((*key, END_YEARS[row.period], float(row.value)))
@@ -1468,7 +1480,14 @@ def get_manual_offroad_capital_costs(
             raise ValueError(f"Manual capital costs: unknown {row.parameter}")
     incumbents = pd.DataFrame(
         [
-            (c, p, v["unit_cost"], v["currency"], v["currency_year"], v.get("yearly_service", float("nan")))
+            (
+                c,
+                p,
+                v["unit_cost"],
+                v["currency"],
+                v["currency_year"],
+                v.get("yearly_service", float("nan")),
+            )
             for (c, p), v in costs.items()
         ],
         columns=[
@@ -1486,7 +1505,9 @@ def get_manual_offroad_capital_costs(
     )
 
 
-def get_manual_offroad_variable_ratios(cache_config: GoldConnectorConfig) -> pd.DataFrame:
+def get_manual_offroad_variable_ratios(
+    cache_config: GoldConnectorConfig,
+) -> pd.DataFrame:
     """
     The previous module's reviewed table of off-road operating to capital cost ratios
     (`cost_variable_multipliers.csv`, cached as `transport_manual_cost_variable`; Open
@@ -1507,7 +1528,9 @@ def get_manual_offroad_variable_ratios(cache_config: GoldConnectorConfig) -> pd.
         "freight_marine": TransportClass.FreightMarine,
     }
     logger.debug("Loading cached manual off-road variable cost ratios")
-    raw = pd.read_parquet(cached_dataset_path(cache_config, "transport_manual_cost_variable"))
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "transport_manual_cost_variable")
+    )
     unknown = raw.loc[
         ~raw["category"].isin(list(CLASSES))
         | (raw["sub_category"] != "all")
@@ -1517,7 +1540,9 @@ def get_manual_offroad_variable_ratios(cache_config: GoldConnectorConfig) -> pd.
         raise ValueError(f"Manual variable cost ratios: unknown rows\n{unknown}")
     return pd.DataFrame(
         {
-            "transport_class": pd.Series([CLASSES[c] for c in raw["category"]], dtype=object),
+            "transport_class": pd.Series(
+                [CLASSES[c] for c in raw["category"]], dtype=object
+            ),
             "ratio": raw["value"].astype(float).to_numpy(),
         }
     )
@@ -1556,7 +1581,8 @@ def get_faa_aircraft_service(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     rows = []
     for group, (transport_class, tonnes) in GROUPS.items():
         mine = raw.loc[
-            (raw["operating_group"] == group) & (raw["aircraft_category"] == "All Aircraft")
+            (raw["operating_group"] == group)
+            & (raw["aircraft_category"] == "All Aircraft")
         ]
         values = {}
         for column in (
@@ -1608,7 +1634,9 @@ def read_dunsky_report_cells(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     return pd.read_parquet(cached_dataset_path(cache_config, "dunsky_report_cells"))
 
 
-def dunsky_table(cells: pd.DataFrame, table_id: str) -> tuple[pd.DataFrame, dict[int, int]]:
+def dunsky_table(
+    cells: pd.DataFrame, table_id: str
+) -> tuple[pd.DataFrame, dict[int, int]]:
     """
     The body of a Dunsky table, one row per table row and one column per table column
     with the cells' `text`, and the year of each column whose header is a year.
@@ -1627,7 +1655,9 @@ def dunsky_table(cells: pd.DataFrame, table_id: str) -> tuple[pd.DataFrame, dict
         for r in header.itertuples()
         if pd.notna(r.value) and 2000 <= r.value <= 2100
     }
-    body = table.loc[~table["is_header"]].pivot(index="row", columns="column", values="text")
+    body = table.loc[~table["is_header"]].pivot(
+        index="row", columns="column", values="text"
+    )
     return body, years
 
 
@@ -1682,8 +1712,22 @@ def dunsky_charger_ports(cells: pd.DataFrame) -> pd.DataFrame:
     MHDV_IGNORED = {"Total", "Total Ports"}
     # table id, infrastructure, scenario, column of the port label, ports, ignored
     TABLES = [
-        ("t6", LDV, "High access to home charging (base case)", 1, LDV_PORTS, LDV_IGNORED),
-        ("t38", MHDV, "Policy Reference (primary scenario)", 2, MHDV_PORTS, MHDV_IGNORED),
+        (
+            "t6",
+            LDV,
+            "High access to home charging (base case)",
+            1,
+            LDV_PORTS,
+            LDV_IGNORED,
+        ),
+        (
+            "t38",
+            MHDV,
+            "Policy Reference (primary scenario)",
+            2,
+            MHDV_PORTS,
+            MHDV_IGNORED,
+        ),
     ]
     counts: dict[tuple[Infrastructure, str, int], float] = {}
     for table_id, infrastructure, scenario, label, ports, ignored in TABLES:
@@ -1728,7 +1772,11 @@ def dunsky_port_powers(cells: pd.DataFrame) -> pd.DataFrame:
         "Workplace",
         "Home - L2",
     }
-    MHDV_PORTS = {"Overnight": "overnight", "Fast Charge": "fast", "Ultra-Fast Charge": "ultrafast"}
+    MHDV_PORTS = {
+        "Overnight": "overnight",
+        "Fast Charge": "fast",
+        "Ultra-Fast Charge": "ultrafast",
+    }
     rows: list[tuple[Infrastructure, str, float, float]] = []
     body, years = dunsky_table(cells, "t430")  # Table 30
     for _, row in body.iterrows():
@@ -1736,10 +1784,19 @@ def dunsky_port_powers(cells: pd.DataFrame) -> pd.DataFrame:
             continue
         if row[0] not in INSTALLED:
             raise ValueError(f"Dunsky Table 30: unknown charging type {row[0]}")
-        rows.extend((LDV, INSTALLED[row[0]], year, float(row[c])) for c, year in years.items())
+        rows.extend(
+            (LDV, INSTALLED[row[0]], year, float(row[c])) for c, year in years.items()
+        )
     body, years = dunsky_table(cells, "t12")
     for column, year in years.items():
-        rows.append((LDV, "DCFC", year, dunsky_dcfc_cost(body.loc[body[0] == "DCFC", column].iloc[0])[1]))
+        rows.append(
+            (
+                LDV,
+                "DCFC",
+                year,
+                dunsky_dcfc_cost(body.loc[body[0] == "DCFC", column].iloc[0])[1],
+            )
+        )
     body, _ = dunsky_table(cells, "t21")
     for _, row in body.iterrows():
         if row[0] not in MHDV_PORTS:
@@ -1782,7 +1839,11 @@ def dunsky_port_costs(cells: pd.DataFrame) -> pd.DataFrame:
     """
     LDV = Infrastructure.LightDutyChargers
     MHDV = Infrastructure.MediumHeavyDutyChargers
-    MHDV_PORTS = {"Overnight": "overnight", "Fast Charge": "fast", "Ultra-Fast Charge": "ultrafast"}
+    MHDV_PORTS = {
+        "Overnight": "overnight",
+        "Fast Charge": "fast",
+        "Ultra-Fast Charge": "ultrafast",
+    }
     rows: list[tuple[Infrastructure, str, int, float]] = []
     body, years = dunsky_table(cells, "t12")
     for _, row in body.iterrows():
@@ -1801,11 +1862,16 @@ def dunsky_port_costs(cells: pd.DataFrame) -> pd.DataFrame:
             raise ValueError(f"Dunsky Table 21: unknown port {row[0]}")
         for column, year in years.items():
             rows.append(
-                (MHDV, MHDV_PORTS[row[0]], year, float(row[column].replace("$", "").replace(",", "")))
+                (
+                    MHDV,
+                    MHDV_PORTS[row[0]],
+                    year,
+                    float(row[column].replace("$", "").replace(",", "")),
+                )
             )
-    return pd.DataFrame(rows, columns=["infrastructure", "port", "year", "cost"]).assign(
-        currency="CAD", currency_year=2022
-    )
+    return pd.DataFrame(
+        rows, columns=["infrastructure", "port", "year", "cost"]
+    ).assign(currency="CAD", currency_year=2022)
 
 
 def get_manual_infrastructure_costs(
@@ -1842,27 +1908,51 @@ def get_manual_infrastructure_costs(
         "efficiency",
     }
     logger.debug("Loading cached manual charger and H2 station costs")
-    raw = pd.read_parquet(cached_dataset_path(cache_config, "transport_manual_chargers"))
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "transport_manual_chargers")
+    )
     ports = []
     stations: dict[Infrastructure, dict[str, object]] = {}
     ratios = []
     for row in raw.itertuples():
         if row.parameter in IGNORED:
             continue
-        if (row.category, row.sub_category, row.parameter) == ("charger", "ldv", "L1_capex"):
+        if (row.category, row.sub_category, row.parameter) == (
+            "charger",
+            "ldv",
+            "L1_capex",
+        ):
             ports.append(
-                (Infrastructure.LightDutyChargers, "L1", float("nan"), float(row.value), str(row.unit), int(row.currency_year))
+                (
+                    Infrastructure.LightDutyChargers,
+                    "L1",
+                    float("nan"),
+                    float(row.value),
+                    str(row.unit),
+                    int(row.currency_year),
+                )
             )
-        elif (row.category, row.sub_category, row.parameter) == ("charger", "all", "fixed_to_capex_ratio"):
+        elif (row.category, row.sub_category, row.parameter) == (
+            "charger",
+            "all",
+            "fixed_to_capex_ratio",
+        ):
             ratios.append(float(row.value))
-        elif row.category == "h2_refuel" and row.sub_category in STATIONS and row.parameter in (
-            "capex_per_PJ_year",
-            "fixed_cost_per_PJ_year",
+        elif (
+            row.category == "h2_refuel"
+            and row.sub_category in STATIONS
+            and row.parameter
+            in (
+                "capex_per_PJ_year",
+                "fixed_cost_per_PJ_year",
+            )
         ):
             if row.unit not in ("M CAD", "M USD"):
                 raise ValueError(f"Manual H2 station costs: unknown unit {row.unit}")
             station = stations.setdefault(STATIONS[row.sub_category], {})
-            station["investment" if row.parameter == "capex_per_PJ_year" else "fixed"] = float(row.value)
+            station[
+                "investment" if row.parameter == "capex_per_PJ_year" else "fixed"
+            ] = float(row.value)
             station["currency"] = row.unit.split()[1]
             station["currency_year"] = int(row.currency_year)
         else:
@@ -1870,12 +1960,33 @@ def get_manual_infrastructure_costs(
                 f"Manual chargers: unknown row {row.category} {row.sub_category} {row.parameter}"
             )
     if len(ports) != 1 or len(ratios) != 1 or set(stations) != set(STATIONS.values()):
-        raise ValueError("Manual chargers: missing L1 cost, fixed cost ratio or station costs")
+        raise ValueError(
+            "Manual chargers: missing L1 cost, fixed cost ratio or station costs"
+        )
     return (
-        pd.DataFrame(ports, columns=["infrastructure", "port", "year", "cost", "currency", "currency_year"]),
         pd.DataFrame(
-            [(i, s["investment"], s["fixed"], s["currency"], s["currency_year"]) for i, s in stations.items()],
-            columns=["infrastructure", "investment", "fixed", "currency", "currency_year"],
+            ports,
+            columns=[
+                "infrastructure",
+                "port",
+                "year",
+                "cost",
+                "currency",
+                "currency_year",
+            ],
+        ),
+        pd.DataFrame(
+            [
+                (i, s["investment"], s["fixed"], s["currency"], s["currency_year"])
+                for i, s in stations.items()
+            ],
+            columns=[
+                "infrastructure",
+                "investment",
+                "fixed",
+                "currency",
+                "currency_year",
+            ],
         ),
         ratios[0],
     )
@@ -1919,17 +2030,26 @@ def get_manual_charger_parameters(
         "fixed_cost_per_PJ_year",
     }
     logger.debug("Loading cached manual charger parameters")
-    raw = pd.read_parquet(cached_dataset_path(cache_config, "transport_manual_chargers"))
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "transport_manual_chargers")
+    )
     efficiencies = []
     shares = {}
     for row in raw.itertuples():
         if row.parameter in IGNORED:
             continue
-        if row.parameter == "efficiency" and (row.category, row.sub_category) in EFFICIENCIES:
+        if (
+            row.parameter == "efficiency"
+            and (row.category, row.sub_category) in EFFICIENCIES
+        ):
             efficiencies.extend(
-                (i, float(row.value)) for i in EFFICIENCIES[(row.category, row.sub_category)]
+                (i, float(row.value))
+                for i in EFFICIENCIES[(row.category, row.sub_category)]
             )
-        elif row.parameter in SHARES and (row.category, row.sub_category) == ("charger", "ldv"):
+        elif row.parameter in SHARES and (row.category, row.sub_category) == (
+            "charger",
+            "ldv",
+        ):
             shares[SHARES[row.parameter]] = float(row.value)
         else:
             raise ValueError(
@@ -1958,7 +2078,9 @@ def get_afdc_public_ports(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     TERRITORIES = {"YT", "NT", "NU"}
     PORTS = {"level_1_ports": "L1", "level_2_ports": "L2", "dc_fast_ports": "DCFC"}
     logger.debug("Loading cached NREL AFDC public charging stations")
-    raw = pd.read_parquet(cached_dataset_path(cache_config, "afdc_stations_public_2025_12_31"))
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "afdc_stations_public_2025_12_31")
+    )
     if (
         set(raw["access_code"]) != {"public"}
         or set(raw["status_code"]) != {"E"}
@@ -1966,7 +2088,9 @@ def get_afdc_public_ports(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     ):
         raise ValueError("AFDC public stations: not all public, open and electric")
     stations = raw.loc[~raw["region_code"].isin(list(TERRITORIES))]
-    regions = [CANOEProvince(code) for code in stations["region_code"]]  # raises if unknown
+    regions = [
+        CANOEProvince(code) for code in stations["region_code"]
+    ]  # raises if unknown
     counts = stations[list(PORTS)].fillna(0).astype(float).groupby(regions).sum()
     return (
         counts.rename(columns=PORTS)
@@ -1976,7 +2100,9 @@ def get_afdc_public_ports(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     )
 
 
-def get_ramp_charging_load(cache_config: GoldConnectorConfig, survey: str) -> pd.DataFrame:
+def get_ramp_charging_load(
+    cache_config: GoldConnectorConfig, survey: str
+) -> pd.DataFrame:
     """
     Charging load of a fleet of light-duty BEVs simulated with RAMP-mobility for
     Ontario with 2018 weather (revision ontario-2018-corrected-soc-weather-v1),
@@ -2002,7 +2128,9 @@ def get_ramp_charging_load(cache_config: GoldConnectorConfig, survey: str) -> pd
     raw = pd.read_parquet(cached_dataset_path(cache_config, DATASETS[survey]))
     est = timezone(timedelta(hours=-5), "EST")
     local = raw["timestamp_utc"].dt.tz_convert(est)
-    in_year = raw.assign(hour=local.dt.floor("h")).loc[(local.dt.year == 2018).to_numpy()]
+    in_year = raw.assign(hour=local.dt.floor("h")).loc[
+        (local.dt.year == 2018).to_numpy()
+    ]
     hourly = in_year.groupby("hour")["charging_kw_uncontrolled"].mean()
     if len(hourly) != 8760 or hourly.isna().any():
         raise ValueError(f"RAMP {survey}: not every hour of 2018 has a load")
@@ -2030,14 +2158,29 @@ def get_greet_vehicle_cycle(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     ValueError
         If a gas or unit is unknown here, or repeats of a case differ.
     """
-    GASES = {"CO2": CANOEEmission.CO2, "CH4": CANOEEmission.CH4, "N2O": CANOEEmission.N2O}
+    GASES = {
+        "CO2": CANOEEmission.CO2,
+        "CH4": CANOEEmission.CH4,
+        "N2O": CANOEEmission.N2O,
+    }
     logger.debug("Loading cached GREET vehicle-cycle emissions")
-    raw = pd.read_parquet(cached_dataset_path(cache_config, "greet_vehicle_cycle_gases"))
-    if set(raw["source_units"]) != {"g/vehicle-lifetime"} or not set(raw["gas_label"]) <= set(GASES):
+    raw = pd.read_parquet(
+        cached_dataset_path(cache_config, "greet_vehicle_cycle_gases")
+    )
+    if set(raw["source_units"]) != {"g/vehicle-lifetime"} or not set(
+        raw["gas_label"]
+    ) <= set(GASES):
         raise ValueError(
             f"GREET: unknown units {set(raw['source_units'])} or gases {set(raw['gas_label'])}"
         )
-    key = ["family", "vehicle_class", "powertrain", "materials", "range_miles", "gas_label"]
+    key = [
+        "family",
+        "vehicle_class",
+        "powertrain",
+        "materials",
+        "range_miles",
+        "gas_label",
+    ]
     spread = raw.groupby(key)["source_value"].agg(["min", "max"])
     if not (spread["max"] - spread["min"] <= 1e-9 * spread["max"].abs()).all():
         raise ValueError("GREET: repeats of a case differ")
@@ -2129,7 +2272,11 @@ def get_mto_gvwr_counts(
         raise ValueError(f"No MTO Report 4 of {report_year} in the cache")
     pound = 2.20462262
     upper_lb = rows["KG_TO"].astype(float) * pound
-    classes = pd.cut(upper_lb, [8500, 10000, 14000, 16000, 19500, 26000, 33000], labels=[2, 3, 4, 5, 6, 7])
+    classes = pd.cut(
+        upper_lb,
+        [8500, 10000, 14000, 16000, 19500, 26000, 33000],
+        labels=[2, 3, 4, 5, 6, 7],
+    )
     medium = rows["FIT_ACTIVE"].astype(float).groupby(classes, observed=False).sum()
     medium.index = medium.index.astype(int)
     if (medium <= 0).any():
@@ -2222,7 +2369,9 @@ def ceud_ldv_distance(ceud: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(
         {
             "region": [CANOEProvince(code) for code in rows["region_code"]],
-            "transport_class": [SERIES[k] for k in zip(rows["table_id"], rows["raw_series"])],
+            "transport_class": [
+                SERIES[k] for k in zip(rows["table_id"], rows["raw_series"])
+            ],
             "series": "distance",
             "year": rows["year"].astype(int).to_numpy(),
             "value": rows["value"].to_numpy(),
@@ -2405,7 +2554,9 @@ def get_epa_propulsion(cache_config: GoldConnectorConfig) -> pd.DataFrame:
     logger.debug("Loading cached EPA fueleconomy.gov vehicles")
     raw = pd.read_parquet(cached_dataset_path(cache_config, "fueleconomy_vehicles"))
     raw = raw.loc[
-        raw["fuelType1"].isin(["Regular Gasoline", "Premium Gasoline", "Midgrade Gasoline"])
+        raw["fuelType1"].isin(
+            ["Regular Gasoline", "Premium Gasoline", "Midgrade Gasoline"]
+        )
     ]
     if raw.empty:
         raise ValueError("EPA fueleconomy.gov vehicles: no gasoline vehicle")
@@ -2509,7 +2660,9 @@ def get_omega_sales(cache_config: GoldConnectorConfig) -> pd.DataFrame:
         {
             "market": [markets[c] for c in raw["reg_class_id"]],
             "family": [families[t] for t in raw["powertrain_type"]],
-            "range_mi": raw["onroad_charge_depleting_range_mi"].astype(float).to_numpy(),
+            "range_mi": raw["onroad_charge_depleting_range_mi"]
+            .astype(float)
+            .to_numpy(),
             "sales": raw["sales"].astype(float).to_numpy(),
         }
     )
@@ -2611,7 +2764,9 @@ def get_atb_phev(
     )
     raw = raw.loc[raw["vehicle_powertrain"] == "Plug-in Hybrid"]
     segments = [atb_segment(c) for c in raw["vehicle_weight_category"]]
-    powertrains = [atb_powertrain(s, d) for s, d in zip(segments, raw["vehicle_detail"])]
+    powertrains = [
+        atb_powertrain(s, d) for s, d in zip(segments, raw["vehicle_detail"])
+    ]
     known = [p is not None for p in powertrains]
     raw = raw.loc[known]
     segments = [s for s, k in zip(segments, known) if k]
@@ -2631,7 +2786,9 @@ def get_atb_phev(
             "cs": raw["CS(mi/gge)"].astype(float).to_numpy(),
             "cd": raw["CD(Wh/mi)"].astype(float).to_numpy(),
             **{
-                f"{name.lower()}_share": raw[f"{name}_contribution"].astype(float).to_numpy()
+                f"{name.lower()}_share": raw[f"{name}_contribution"]
+                .astype(float)
+                .to_numpy()
                 for name in ("ARB", "EPA55", "EPA65")
             },
             **{
@@ -2644,8 +2801,12 @@ def get_atb_phev(
             },
         }
     )
-    ldv = pd.read_parquet(cached_dataset_path(cache_config, "atb_transport_input_phev_uf_ldv"))
-    mdhd = pd.read_parquet(cached_dataset_path(cache_config, "atb_transport_input_phev_uf_mdhd"))
+    ldv = pd.read_parquet(
+        cached_dataset_path(cache_config, "atb_transport_input_phev_uf_ldv")
+    )
+    mdhd = pd.read_parquet(
+        cached_dataset_path(cache_config, "atb_transport_input_phev_uf_mdhd")
+    )
     return (
         inputs,
         ldv.rename(columns={"range(mi)": "range_mi", "phev_uf": "uf"})[

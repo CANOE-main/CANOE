@@ -75,7 +75,10 @@ def charger_capacity_to_activity(provinces: list[CANOEProvince]) -> pd.DataFrame
         [
             (region, i, PJ_PER_GW_YEAR)
             for region in provinces
-            for i in (Infrastructure.LightDutyChargers, Infrastructure.MediumHeavyDutyChargers)
+            for i in (
+                Infrastructure.LightDutyChargers,
+                Infrastructure.MediumHeavyDutyChargers,
+            )
         ],
         columns=["region", "infrastructure", "capacity_to_activity"],
     )
@@ -166,7 +169,8 @@ def existing_charger_capacity(
                 n
                 * step_value(
                     powers.loc[
-                        (powers["infrastructure"] == infrastructure) & (powers["port"] == port)
+                        (powers["infrastructure"] == infrastructure)
+                        & (powers["port"] == port)
                     ],
                     "power",
                     year,
@@ -174,7 +178,9 @@ def existing_charger_capacity(
                 for port, n in ports.items()
             )
             rows.append((region, infrastructure, vintage, kw / 1e6))
-    return pd.DataFrame(rows, columns=["region", "infrastructure", "vintage", "capacity"])
+    return pd.DataFrame(
+        rows, columns=["region", "infrastructure", "vintage", "capacity"]
+    )
 
 
 def charging_load_by_time_slice(

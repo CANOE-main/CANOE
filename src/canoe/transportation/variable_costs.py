@@ -82,13 +82,13 @@ def per_passenger_km(per_mile: float, load: float) -> float:
     return per_mile / (mile * load) * 1000
 
 
-def loads_at(load: pd.DataFrame, year: int) -> dict[tuple[CANOEProvince, TransportClass], float]:
+def loads_at(
+    load: pd.DataFrame, year: int
+) -> dict[tuple[CANOEProvince, TransportClass], float]:
     """The load (passengers or tonnes per vehicle) of each province and class in
     `year`, from `efficiencies.road_load_factors`."""
     rows = load.loc[load["year"] == year]
-    return {
-        (r.region, r.transport_class): float(r.load) for r in rows.itertuples()
-    }
+    return {(r.region, r.transport_class): float(r.load) for r in rows.itertuples()}
 
 
 def atb_class_prices(
@@ -103,7 +103,9 @@ def atb_class_prices(
     ]
     prices: dict[tuple[str, Powertrain], dict[int, float]] = {}
     for r in rows.itertuples():
-        prices.setdefault((r.vehicle_class, r.powertrain), {})[int(r.year)] = float(r.value)
+        prices.setdefault((r.vehicle_class, r.powertrain), {})[int(r.year)] = float(
+            r.value
+        )
     return prices
 
 
@@ -136,8 +138,13 @@ def burnham_cost_per_mile(
     class_multiplier = classes.set_index("vehicle_class")["multiplier"]
     own = powertrains.loc[powertrains["powertrain"] == powertrain]
     if len(own) != 1 or not set(class_weights) <= set(class_multiplier.index):
-        raise ValueError(f"No Burnham coefficients for {powertrain.value} {sorted(class_weights)}")
-    multiplier, maintenance = float(own["multiplier"].iloc[0]), float(own["maintenance"].iloc[0])
+        raise ValueError(
+            f"No Burnham coefficients for {powertrain.value} {sorted(class_weights)}"
+        )
+    multiplier, maintenance = (
+        float(own["multiplier"].iloc[0]),
+        float(own["maintenance"].iloc[0]),
+    )
     repair = sum(
         weight
         * class_multiplier[name]
@@ -191,7 +198,10 @@ def ldv_variable_costs(
     atb = weights.loc[weights["basis"] == "atb"]
     shares = {
         market: dict(
-            zip(group["vehicle_class"], group["fit_active_stock"] / group["fit_active_stock"].sum())
+            zip(
+                group["vehicle_class"],
+                group["fit_active_stock"] / group["fit_active_stock"].sum(),
+            )
         )
         for market, group in atb.groupby("ceud_class")
     }
@@ -201,7 +211,9 @@ def ldv_variable_costs(
         if c not in LDV_CLASSES:
             continue
         market = ceud_class(c)
-        last = vintage_last_year(r.vintage, existing_periods, reference_year, projection_years)
+        last = vintage_last_year(
+            r.vintage, existing_periods, reference_year, projection_years
+        )
         age = projection_years[r.period] - last
         parts = (
             {q: s for q, s in range_shares[(market, families[p])].items() if s > 0}
@@ -215,12 +227,21 @@ def ldv_variable_costs(
                 if (name, q) not in class_prices:
                     raise ValueError(f"No ATB price for {name} {q.value}")
                 prices[name] = price_from(class_prices[(name, q)], last)
-            per_mile += share * burnham_cost_per_mile(age, q, prices, shares[market], burnham)
+            per_mile += share * burnham_cost_per_mile(
+                age, q, prices, shares[market], burnham
+            )
         cost = per_passenger_km(per_mile * conversion, loads[(r.region, c)])
         rows.append((r.region, c, p, r.vintage, r.period, cost))
     return pd.DataFrame(
         rows,
-        columns=["region", "transport_class", "powertrain", "vintage", "period", "cost"],
+        columns=[
+            "region",
+            "transport_class",
+            "powertrain",
+            "vintage",
+            "period",
+            "cost",
+        ],
     )
 
 
@@ -280,7 +301,10 @@ def bean_cost_per_mile(
     table = bean.set_index(["gvwr_class", "vocation", "powertrain"])
     total = 0.0
     for name, weight in weights.items():
-        key = (*bean_class(int(gvwr.loc[name, "gvwr_class"]), gvwr.loc[name, "vocation"]), source)
+        key = (
+            *bean_class(int(gvwr.loc[name, "gvwr_class"]), gvwr.loc[name, "vocation"]),
+            source,
+        )
         if key not in table.index:
             raise ValueError(f"No BEAN maintenance for {key}")
         row = table.loc[key]
@@ -293,7 +317,9 @@ def mhdv_variable_costs(
     classes: pd.DataFrame,
     bean: pd.DataFrame,
     heavy_weights: dict[tuple[CANOEProvince, TransportClass], dict[str, float]],
-    mhdv_prices: dict[tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]],
+    mhdv_prices: dict[
+        tuple[CANOEProvince, TransportClass], dict[tuple[Powertrain, int], float]
+    ],
     intercity: dict[Powertrain, dict[int, float]],
     loads: dict[tuple[CANOEProvince, TransportClass], float],
     existing_periods: list[int],
@@ -329,21 +355,34 @@ def mhdv_variable_costs(
     rows = []
     for r in keys.itertuples():
         c, p = r.transport_class, r.powertrain
-        if c not in (C.MediumTrucks, C.HeavyTrucks, C.TransitBuses, C.SchoolBuses, C.IntercityBuses):
+        if c not in (
+            C.MediumTrucks,
+            C.HeavyTrucks,
+            C.TransitBuses,
+            C.SchoolBuses,
+            C.IntercityBuses,
+        ):
             continue
-        last = vintage_last_year(r.vintage, existing_periods, reference_year, projection_years)
+        last = vintage_last_year(
+            r.vintage, existing_periods, reference_year, projection_years
+        )
         age = projection_years[r.period] - last
         own = C.TransitBuses if c in (C.SchoolBuses, C.IntercityBuses) else c
-        per_mile = bean_cost_per_mile(age, p, heavy_weights[(r.region, own)], classes, bean)
+        per_mile = bean_cost_per_mile(
+            age, p, heavy_weights[(r.region, own)], classes, bean
+        )
         ratio = 1.0
         if c != own:
             transit = mhdv_prices[(r.region, C.TransitBuses)]
-            transit_price = price_from(
-                {y: v for (t, y), v in transit.items() if t == p}, last
-            ) * atb_conversion
+            transit_price = (
+                price_from({y: v for (t, y), v in transit.items() if t == p}, last)
+                * atb_conversion
+            )
             if c == C.SchoolBuses:
                 school = mhdv_prices[(r.region, C.SchoolBuses)]
-                price = price_from({y: v for (t, y), v in school.items() if t == p}, last)
+                price = price_from(
+                    {y: v for (t, y), v in school.items() if t == p}, last
+                )
                 ratio = price * atb_conversion / transit_price
             else:
                 year = max(last, min(min(v) for v in intercity.values()))
@@ -351,11 +390,20 @@ def mhdv_variable_costs(
                 if price is None:
                     raise ValueError(f"No REGEN price for intercity buses {p.value}")
                 ratio = price * regen_conversion / transit_price
-        cost = per_passenger_km(per_mile * bean_conversion * ratio, loads[(r.region, c)])
+        cost = per_passenger_km(
+            per_mile * bean_conversion * ratio, loads[(r.region, c)]
+        )
         rows.append((r.region, c, p, r.vintage, r.period, cost))
     return pd.DataFrame(
         rows,
-        columns=["region", "transport_class", "powertrain", "vintage", "period", "cost"],
+        columns=[
+            "region",
+            "transport_class",
+            "powertrain",
+            "vintage",
+            "period",
+            "cost",
+        ],
     )
 
 
@@ -390,16 +438,34 @@ def motorcycle_variable_costs(
         if r.transport_class != TransportClass.Motorcycles:
             continue
         if r.powertrain not in maintenance:
-            raise ValueError(f"No GCAM maintenance for motorcycles {r.powertrain.value}")
-        last = vintage_last_year(r.vintage, existing_periods, reference_year, projection_years)
+            raise ValueError(
+                f"No GCAM maintenance for motorcycles {r.powertrain.value}"
+            )
+        last = vintage_last_year(
+            r.vintage, existing_periods, reference_year, projection_years
+        )
         yearly = price_from(maintenance[r.powertrain], last) * conversion
         passenger_km = distance[r.region] * loads[(r.region, r.transport_class)]
         rows.append(
-            (r.region, r.transport_class, r.powertrain, r.vintage, r.period, yearly / passenger_km * 1000)
+            (
+                r.region,
+                r.transport_class,
+                r.powertrain,
+                r.vintage,
+                r.period,
+                yearly / passenger_km * 1000,
+            )
         )
     return pd.DataFrame(
         rows,
-        columns=["region", "transport_class", "powertrain", "vintage", "period", "cost"],
+        columns=[
+            "region",
+            "transport_class",
+            "powertrain",
+            "vintage",
+            "period",
+            "cost",
+        ],
     )
 
 

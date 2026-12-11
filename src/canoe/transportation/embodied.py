@@ -56,9 +56,12 @@ def greet_class_weights(
         return {"Class 6 PnD Trucks": 1.0}
     if transport_class in (C.PassengerLightTrucks, C.FreightLightTrucks):
         rows = ldv_weights.loc[
-            (ldv_weights["basis"] == "atb") & (ldv_weights["ceud_class"] == "Light Truck")
+            (ldv_weights["basis"] == "atb")
+            & (ldv_weights["ceud_class"] == "Light Truck")
         ]
-        native = dict(zip(rows["vehicle_class"], rows["fit_active_stock"].astype(float)))
+        native = dict(
+            zip(rows["vehicle_class"], rows["fit_active_stock"].astype(float))
+        )
         mapping = LIGHT_TRUCKS
     elif transport_class == C.HeavyTrucks:
         native, mapping = heavy_weights, HEAVY
@@ -153,14 +156,25 @@ def embodied_emissions(
     ValueError
         If GREET has no case for a class, powertrain, range and gas.
     """
-    LIGHT = (TransportClass.Cars, TransportClass.PassengerLightTrucks, TransportClass.FreightLightTrucks)
+    LIGHT = (
+        TransportClass.Cars,
+        TransportClass.PassengerLightTrucks,
+        TransportClass.FreightLightTrucks,
+    )
     HEAVY = (TransportClass.MediumTrucks, TransportClass.HeavyTrucks)
     FAMILIES = {
         Powertrain.BatteryElectricArchetype: "BEV",
         Powertrain.GasolinePlugInHybridArchetype: "PHEV",
     }
     cases = {
-        (r.family, r.vehicle_class, r.powertrain, r.materials, r.range_miles, r.emission): r.value
+        (
+            r.family,
+            r.vehicle_class,
+            r.powertrain,
+            r.materials,
+            r.range_miles,
+            r.emission,
+        ): r.value
         for r in greet.itertuples()
     }
     rows = []
@@ -169,7 +183,9 @@ def embodied_emissions(
         if c not in LIGHT + HEAVY:
             continue
         family, mats = ("ldv", materials) if c in LIGHT else ("mhdv", "none")
-        classes = greet_class_weights(c, ldv_weights, heavy_weights.get((r.region, c), {}))
+        classes = greet_class_weights(
+            c, ldv_weights, heavy_weights.get((r.region, c), {})
+        )
         powertrains = greet_powertrain(
             r.powertrain,
             range_shares.get((ceud_class(c), FAMILIES.get(r.powertrain, "")), {}),
@@ -185,7 +201,14 @@ def embodied_emissions(
             rows.append((r.region, c, r.powertrain, r.vintage, emission, grams * 1e-6))
     return pd.DataFrame(
         rows,
-        columns=["region", "transport_class", "powertrain", "vintage", "emission", "value"],
+        columns=[
+            "region",
+            "transport_class",
+            "powertrain",
+            "vintage",
+            "emission",
+            "value",
+        ],
     )
 
 

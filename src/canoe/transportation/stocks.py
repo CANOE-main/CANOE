@@ -554,7 +554,10 @@ def bus_relative_consumption(
     for name in transit_classes:
         mine = rows.loc[rows["vehicle_class"] == name]
         economy = dict(zip(mine["powertrain"], mine["value"]))
-        if Powertrain.Diesel not in economy or Powertrain.BatteryElectric not in economy:
+        if (
+            Powertrain.Diesel not in economy
+            or Powertrain.BatteryElectric not in economy
+        ):
             raise ValueError(
                 f"ATB: no {name} fuel economy of both diesel and battery-electric "
                 + f"({trajectory}, {year})"

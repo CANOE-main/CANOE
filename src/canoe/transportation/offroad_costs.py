@@ -74,7 +74,9 @@ def offroad_cost_multiplier(
     return float(np.interp(year, rows["until_year"], rows["multiplier"]))
 
 
-def aircraft_hourly_service(faa: pd.DataFrame, transport_class: TransportClass) -> float:
+def aircraft_hourly_service(
+    faa: pd.DataFrame, transport_class: TransportClass
+) -> float:
     """Passenger-km or tonne-km an average aircraft gives in a block hour: block speed
     × capacity × load factor (see `loaders.get_faa_aircraft_service`)."""
     row = faa.loc[faa["transport_class"] == transport_class].iloc[0]
@@ -109,8 +111,12 @@ def offroad_unit_cost(
         raise ValueError(f"{len(rows)} CIMS costs for {transport_class.value}")
     incumbent = rows.iloc[0]
     if transport_class in (TransportClass.PassengerAir, TransportClass.FreightAir):
-        hours = float(faa.loc[faa["transport_class"] == transport_class, "daily_hours"].iloc[0])
-        yearly_service = aircraft_hourly_service(faa, transport_class) * hours * 365 / 1000
+        hours = float(
+            faa.loc[faa["transport_class"] == transport_class, "daily_hours"].iloc[0]
+        )
+        yearly_service = (
+            aircraft_hourly_service(faa, transport_class) * hours * 365 / 1000
+        )
     else:
         yearly_service = float(incumbent["yearly_service"])
     return (
@@ -155,7 +161,9 @@ def offroad_investment_costs(
             r.powertrain,
             projection_years[r.vintage],
         )
-        rows.append((r.region, r.transport_class, r.powertrain, r.vintage, cost * conversion))
+        rows.append(
+            (r.region, r.transport_class, r.powertrain, r.vintage, cost * conversion)
+        )
     return pd.DataFrame(
         rows, columns=["region", "transport_class", "powertrain", "vintage", "cost"]
     )
@@ -200,19 +208,32 @@ def offroad_variable_costs(
         if c not in TransportClass.offroad_modes():
             continue
         if c in (TransportClass.PassengerAir, TransportClass.FreightAir):
-            maintenance = float(faa.loc[faa["transport_class"] == c, "maintenance"].iloc[0])
+            maintenance = float(
+                faa.loc[faa["transport_class"] == c, "maintenance"].iloc[0]
+            )
             cost = maintenance / aircraft_hourly_service(faa, c) * 1000 * faa_conversion
         else:
             ratio = ratios.loc[ratios["transport_class"] == c, "ratio"]
             if len(ratio) != 1:
                 raise ValueError(f"{len(ratio)} operating cost ratios for {c.value}")
-            last = vintage_last_year(r.vintage, existing_periods, reference_year, projection_years)
-            capital = offroad_unit_cost(incumbents, faa, multipliers, c, r.powertrain, last)
+            last = vintage_last_year(
+                r.vintage, existing_periods, reference_year, projection_years
+            )
+            capital = offroad_unit_cost(
+                incumbents, faa, multipliers, c, r.powertrain, last
+            )
             cost = float(ratio.iloc[0]) * capital * cims_conversion
         rows.append((r.region, c, r.powertrain, r.vintage, r.period, cost))
     return pd.DataFrame(
         rows,
-        columns=["region", "transport_class", "powertrain", "vintage", "period", "cost"],
+        columns=[
+            "region",
+            "transport_class",
+            "powertrain",
+            "vintage",
+            "period",
+            "cost",
+        ],
     )
 
 

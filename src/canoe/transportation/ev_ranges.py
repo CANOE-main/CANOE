@@ -115,9 +115,11 @@ def omega_range_shares(
         range_bucket(family, miles)
         for family, miles in zip(sales["family"], sales["range_mi"])
     ]
-    totals = sales.assign(bucket=buckets).groupby(["market", "family", "bucket"])[
-        "sales"
-    ].sum()
+    totals = (
+        sales.assign(bucket=buckets)
+        .groupby(["market", "family", "bucket"])["sales"]
+        .sum()
+    )
     result: dict[tuple[str, str], dict[Powertrain, float]] = {}
     for market in sorted(set(sales["market"])):
         for family, ranges in expected.items():
@@ -146,13 +148,18 @@ def new_capacity_range_shares(
 
     Returns columns `region`, `transport_class`, `powertrain`, `vintage` and `share`.
     """
-    FAMILIES = {Powertrain.BatteryElectric: "BEV", Powertrain.GasolinePlugInHybrid: "PHEV"}
+    FAMILIES = {
+        Powertrain.BatteryElectric: "BEV",
+        Powertrain.GasolinePlugInHybrid: "PHEV",
+    }
     rows = []
     for t in technologies:
         family = t.powertrain.range_family()
         if family is None:
             continue
-        share = range_shares[(ceud_class(t.transport_class), FAMILIES[family])][t.powertrain]
+        share = range_shares[(ceud_class(t.transport_class), FAMILIES[family])][
+            t.powertrain
+        ]
         rows.extend(
             (region, t.transport_class, t.powertrain, period, share)
             for region in provinces

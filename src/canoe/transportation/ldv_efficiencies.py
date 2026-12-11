@@ -75,11 +75,18 @@ def classify_ratings(ratings: pd.DataFrame, epa: pd.DataFrame) -> pd.DataFrame:
     hhv = {"gasoline": 33.568202923012876, "diesel": 38.59941622386618}  # MJ per litre
 
     def normalised(values: pd.Series) -> pd.Series:
-        return values.fillna("").astype(str).str.lower().str.replace(r"[^a-z0-9]", "", regex=True)
+        return (
+            values.fillna("")
+            .astype(str)
+            .str.lower()
+            .str.replace(r"[^a-z0-9]", "", regex=True)
+        )
 
     eligible = epa.loc[~epa["propulsion"].isin(["battery_electric", "plug_in_hybrid"])]
     labels = (
-        eligible.assign(make=normalised(eligible["make"]), model=normalised(eligible["model"]))
+        eligible.assign(
+            make=normalised(eligible["make"]), model=normalised(eligible["model"])
+        )
         .groupby(["year", "make", "model"])["propulsion"]
         .agg(lambda values: frozenset(values))
     )
@@ -102,9 +109,9 @@ def classify_ratings(ratings: pd.DataFrame, epa: pd.DataFrame) -> pd.DataFrame:
         for g, n, h in zip(gasoline, named, hybrid)
     ]
     rows["mj"] = rows["consumption"] * rows["fuel"].map(hhv) / 100
-    return rows[["year", "make", "model", "vehicle_class", "powertrain", "mj"]].reset_index(
-        drop=True
-    )
+    return rows[
+        ["year", "make", "model", "vehicle_class", "powertrain", "mj"]
+    ].reset_index(drop=True)
 
 
 def class_ratings(
@@ -180,7 +187,9 @@ def ldv_atb_consumption(
                 sum(
                     share[row.vehicle_class]
                     * atb_energy_per_km(
-                        row.value, powertrain.is_battery_electric(), row.gallon_equivalent
+                        row.value,
+                        powertrain.is_battery_electric(),
+                        row.gallon_equivalent,
                     )
                     for row in cell.itertuples()
                 )
@@ -266,7 +275,9 @@ def baseline(
     own = ratings.get((ceud, powertrain, base_year))
     if own is not None:
         return own
-    years = [y for (c, p, y) in ratings if c == ceud and p == powertrain and y < base_year]
+    years = [
+        y for (c, p, y) in ratings if c == ceud and p == powertrain and y < base_year
+    ]
     if years:
         latest = max(years)
         ratio = rating_ratio(ratings, ceud, powertrain, base_year, latest)
@@ -310,9 +321,7 @@ def atb_at(
     return float(np.interp(year, [y for y, _ in points], [v for _, v in points]))
 
 
-def cohort_weights(
-    cohorts: pd.DataFrame, shares: pd.DataFrame
-) -> dict[tuple, float]:
+def cohort_weights(cohorts: pd.DataFrame, shares: pd.DataFrame) -> dict[tuple, float]:
     """
     Vehicles of each yearly cohort still in the stock of the first period, by region,
     class, year and powertrain: the survivors (`stocks.sales_cohorts`) times the
@@ -332,8 +341,8 @@ def cohort_weights(
     for (region, transport_class, year), alive in survivors.items():
         for powertrain in Powertrain:
             if (region, transport_class, powertrain) in known:
-                weights[(region, transport_class, year, powertrain)] = alive * share.get(
-                    (region, transport_class, year, powertrain), 0.0
+                weights[(region, transport_class, year, powertrain)] = (
+                    alive * share.get((region, transport_class, year, powertrain), 0.0)
                 )
             else:
                 weights[(region, transport_class, year, powertrain)] = alive
@@ -440,7 +449,9 @@ def new_means(
         value = baseline(ratings, atb, ceud, anchor, base_year)
     return (
         region_load[(transport_class, base_year)],
-        value * atb_at(atb, ceud, powertrain, year) / atb_at(atb, ceud, anchor, base_year),
+        value
+        * atb_at(atb, ceud, powertrain, year)
+        / atb_at(atb, ceud, anchor, base_year),
     )
 
 
@@ -526,7 +537,11 @@ def ldv_efficiencies(
     efficiencies: list[float] = []
     for row in wanted.itertuples():
         region_load = loads.get(row.region, {})
-        c, p, ceud = row.transport_class, row.powertrain, ceud_class(row.transport_class)
+        c, p, ceud = (
+            row.transport_class,
+            row.powertrain,
+            ceud_class(row.transport_class),
+        )
         first_year = min((y for k, y in region_load if k == c), default=0)
         years, existing = vintage_years(
             row.vintage, existing_periods, first_year, reference_year, projection_years
@@ -550,7 +565,15 @@ def ldv_efficiencies(
             shares = range_shares[(market, aggregates[p])]
             parts = {
                 q: existing_means(
-                    ratings, atb, ceud, q, years, base_year, region_load, c, weight_of[p]
+                    ratings,
+                    atb,
+                    ceud,
+                    q,
+                    years,
+                    base_year,
+                    region_load,
+                    c,
+                    weight_of[p],
                 )
                 for q, s in shares.items()
                 if s > 0
@@ -572,15 +595,31 @@ def ldv_efficiencies(
                 if share == 0:
                     continue
                 mean_load, mean_energy = new_means(
-                    ratings, atb, ceud, q, years[0], base_year, region_load, c,
-                    anchor_years, weight_of[q],
+                    ratings,
+                    atb,
+                    ceud,
+                    q,
+                    years[0],
+                    base_year,
+                    region_load,
+                    c,
+                    anchor_years,
+                    weight_of[q],
                 )
                 energy_per_service += share * mean_energy / mean_load
             efficiencies.append(1 / energy_per_service)
         else:
             mean_load, mean_energy = new_means(
-                ratings, atb, ceud, p, years[0], base_year, region_load, c,
-                anchor_years, weight_of[p],
+                ratings,
+                atb,
+                ceud,
+                p,
+                years[0],
+                base_year,
+                region_load,
+                c,
+                anchor_years,
+                weight_of[p],
             )
             efficiencies.append(mean_load / mean_energy)
     return wanted.assign(efficiency=efficiencies).reset_index(drop=True)
