@@ -31,6 +31,7 @@ future_periods = [2025, 2030, 2035, 2040, 2045]
 period_step = 5
 provinces = ["AB", "ON", "BC", "MB", "SK", "QC", "PEI", "NS", "NB", "NLLAB"]
 global_discount_rate = 0.03
+build_cache = { "snapshot_after" = ["residential"] }
 
 # Projected GDP and population that grow the sector demands, inherited by the sectors.
 # gdp: { source = "cer", scenario = ... } with scenario "Canada Net-zero", "Current
@@ -177,7 +178,7 @@ pca_components = 6
 # hierarchical, k_means, k_medoids or adjacent_periods
 method = "hierarchical"
 # Representative days, forced and extreme days included
-n_periods = 4
+n_periods = 8
 forced_days = ["D041"]
 # Days with the highest/lowest hourly value (peak) or daily mean of any series
 # of data_dir
@@ -193,4 +194,5 @@ min_mean = []
 solver = "gurobi"
 scenario_mode = "perfect_foresight"
 silent = false
-save_duals = true
+save_duals = false
+extensions = ["growth_rates"]

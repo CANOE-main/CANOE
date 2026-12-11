@@ -399,7 +399,12 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
             reference_year=first_period,
             extrapolate=extrapolate,
         )
-        existing_stock = pd.concat([road_stock, motorcycles, buses, offroad])
+        # Vintages under the tolerance are left out of the model altogether: their
+        # parameters would be rows of processes with no capacity, which Temoa rejects
+        existing_stock = without_negligible_capacity(
+            pd.concat([road_stock, motorcycles, buses, offroad]),
+            cfg.existing_capacity_tolerance,
+        )
         # New vintages retire along their class's curve; existing ones along the
         # curve of their cohorts
         survival_curve = pd.concat(
@@ -733,9 +738,7 @@ def build_transportation(cfg: "CANOETransportationConfig") -> CANOEModuleOutput:
         ]
         vehicle_parameters = VehicleParameters(
             efficiency=efficiency,
-            existing_capacity=without_negligible_capacity(
-                existing_stock, cfg.existing_capacity_tolerance
-            ),
+            existing_capacity=existing_stock,
             lifetime=lifetime,
             capacity_to_activity=capacity_to_activity,
             capacity_factor=capacity_factor,

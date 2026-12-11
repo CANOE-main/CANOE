@@ -1,4 +1,4 @@
-input_database = "../canoe-pwd/canoe-v4-all-high.sqlite"
+input_database = "../canoe-pwd/canoe.sqlite"
 
 # Reduce the database to representative days before running Temoa
 # [representative_periods_config]
@@ -35,7 +35,7 @@ pca_components = 6
 # hierarchical, k_means, k_medoids or adjacent_periods
 method = "hierarchical"
 # Representative days, forced and extreme days included
-n_periods = 16
+n_periods = 8
 forced_days = []
 # Days with the highest/lowest hourly value (peak) or daily mean of any series
 # of data_dir
@@ -49,5 +49,5 @@ solver = "gurobi"
 scenario_mode = "perfect_foresight"
 silent = false
 save_duals = true
-save_lp_file = true
+save_lp_file = false
 extensions = ["growth_rates"]

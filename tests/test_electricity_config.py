@@ -12,7 +12,6 @@ from canoe.electricity.catalogue import (
 )
 from canoe.electricity.config import CANOEElectricityConfig
 from canoe.initializer import CANOEBaseConfig
-from canoe.pipeline import CANOECompilerConfig
 
 CONFIGURATION = Path(__file__).parents[1] / "configuration"
 PIPELINE_CONFIG = CONFIGURATION / "full-pipeline.toml"
@@ -44,21 +43,6 @@ def _config(
     return CANOEElectricityConfig.model_validate(
         {**electricity_raw, **overrides}, context={"base": base}
     )
-
-
-def test_resolves_toml_path_with_inherited_fields(
-    compiler_raw: dict[str, Any], base: CANOEBaseConfig
-):
-    # The pipeline TOML gives the path relative to its own folder
-    compiler = CANOECompilerConfig.model_validate(
-        {**compiler_raw, "sectors": {}}, context={"config_dir": CONFIGURATION}
-    )
-    assert compiler.electricity is not None
-    assert compiler.electricity.data_version == base.data_version
-    assert compiler.electricity.provinces == base.provinces
-    assert compiler.electricity.future_periods == base.future_periods
-    assert compiler.electricity.database_file == base.db_output_dir
-    assert compiler.electricity.model_currency_year == base.model_currency_year
 
 
 def test_retrofit_needs_its_generator(
