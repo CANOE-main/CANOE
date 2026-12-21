@@ -74,7 +74,11 @@ def compute_ceud_shares(energy_use_by_source: pd.DataFrame) -> pd.DataFrame:
         _usable_shares(group)
         for _, group in energy_use_by_source.groupby(_KEYS, sort=False)
     ]
-    return pd.concat(frames, ignore_index=True)[[*_KEYS, "fuel", "share"]]  # pyright: ignore[reportReturnType]
+    columns = [*_KEYS, "fuel", "share"]
+    # No rows when every (province, subsector) is modelled as process heat
+    if not frames:
+        return pd.DataFrame(columns=columns)
+    return pd.concat(frames, ignore_index=True)[columns]  # pyright: ignore[reportReturnType]
 
 
 def _usable_shares(group: pd.DataFrame) -> pd.DataFrame:

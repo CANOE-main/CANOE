@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from canoe_schema.v4_0 import DataSet
 from loguru import logger
 
-from canoe.common import CANOEModuleOutput, CANOESector, atomic_transaction
+from canoe.common import CANOEFuel, CANOEModuleOutput, CANOESector, atomic_transaction
 from canoe.common.naming import DatasetIdentifier
 from canoe.common.projections import (
     DemandProjectionPoint,
@@ -25,6 +25,9 @@ from .energy_use import (
 from .entities import build_industry_entities
 from .input_splits import compute_ceud_shares, compute_input_splits
 from .loaders import get_statcan_atlantic_industry_shares
+from .process_heat.loaders import get_process_heat_baseline
+from .representation import split_routes
+from .subsectors import IndustrySubsector, SubsectorRepresentation
 from .validation import validate_db_against_config
 
 if TYPE_CHECKING:
@@ -48,15 +51,13 @@ def build_industry(cfg: "CANOEIndustryConfig") -> CANOEModuleOutput:
     )
     logger.debug(f"Industry data set: {sector_data_id.get_dataset_code()}")
     subsectors = cfg.modelled_subsectors()
-    own_fuels = {s: cfg.fuels_of(s) for s in subsectors if cfg.fuels_of(s) != cfg.fuels}
     logger.debug(
-        f"Industry subsectors: {', '.join(s.short_desc() for s in subsectors)}; "
-        + f"fuels: {', '.join(f.value for f in cfg.fuels)}"
-        + "".join(
-            f"; {s.short_desc()} fuels: {', '.join(f.value for f in fuels)}"
-            for s, fuels in own_fuels.items()
+        _settings_summary(
+            cfg.fuels,
+            {s: cfg.fuels_of(s) for s in subsectors},
+            {s: cfg.requested_representation(s) for s in subsectors},
+            cfg.other_fuels,
         )
-        + f"; other fuels: {cfg.other_fuels}"
     )
 
     # Wrap everything in an atomic transaction
@@ -77,6 +78,8 @@ def build_industry(cfg: "CANOEIndustryConfig") -> CANOEModuleOutput:
         energy_use = compute_energy_use(ceud, atlantic_shares)
         energy_use_by_source = compute_energy_use_by_source(ceud, atlantic_shares)
         check_energy_use(energy_use, cfg.missing_data_behavior)
+        # Process heat data of the industrial electrification pipeline
+        heat_baseline = get_process_heat_baseline()
         # Projected GDP (national or by province, see `gdp`)
         gdp_table = get_gdp_table(cfg.gdp, cfg.data_cache_config)
         logger.debug(
@@ -88,9 +91,24 @@ def build_industry(cfg: "CANOEIndustryConfig") -> CANOEModuleOutput:
 
         # Compute parameters
         # ------------------
+        # Representation of each (province, subsector): process heat where asked for
+        # and the data has it, fuel mix everywhere else. Decided here only; each
+        # route below sees only its own data.
+        routes = split_routes(
+            {s: cfg.requested_representation(s) for s in subsectors},
+            energy_use,
+            energy_use_by_source,
+            heat_baseline,
+            cfg.missing_data_behavior,
+        )
+        if not routes.process_heat.is_empty():
+            raise NotImplementedError("Process heat subsectors are not implemented yet")
+        fuel_mix = routes.fuel_mix
+
+        # Fuel mix route
         # - Shares (province, subsector, fuel) of each source in the CEUD energy use,
         #   with the sources NRCan does not publish sharing the rest
-        shares = compute_ceud_shares(energy_use_by_source)
+        shares = compute_ceud_shares(fuel_mix.energy_use_by_source)
         # - Demand (region, period, subsector): CEUD energy use (less "Other" fuels
         #   with other_fuels = "deduct") indexed to the projected gdp growth of the
         #   province
@@ -103,11 +121,15 @@ def build_industry(cfg: "CANOEIndustryConfig") -> CANOEModuleOutput:
             cfg.demand_projection_point,
         )
         demand_df = compute_demand(
-            energy_use, energy_use_by_source, shares, gdp_growth, cfg.other_fuels
+            fuel_mix.energy_use,
+            fuel_mix.energy_use_by_source,
+            shares,
+            gdp_growth,
+            cfg.other_fuels,
         )
         # - Input splits (region, period, subsector, fuel): the CEUD fuel mix, with
         #   the share of the sources a subsector does not model spread over its fuels
-        input_fuels_of = {s: cfg.input_fuels_of(s) for s in subsectors}
+        input_fuels_of = {s: cfg.input_fuels_of(s) for s in fuel_mix.subsectors()}
         input_split_df = compute_input_splits(
             shares, input_fuels_of, cfg.future_periods
         )
@@ -161,6 +183,35 @@ def build_industry(cfg: "CANOEIndustryConfig") -> CANOEModuleOutput:
         # The fuels the technologies take, where they take them ("Other" fuels are
         # supplied by the industry itself)
         fuel_imports=entities.fuel_imports()
+    )
+
+
+def _settings_summary(
+    fuels: list[CANOEFuel],
+    fuels_of: dict[IndustrySubsector, list[CANOEFuel]],
+    requested: dict[IndustrySubsector, SubsectorRepresentation],
+    other_fuels: OtherFuelsTreatment,
+) -> str:
+    """
+    One-line summary of the industry settings for the log: the modelled subsectors
+    (keys of `fuels_of`), the sector's fuels, the subsectors with their own fuels,
+    the treatment of "Other" fuels and the subsectors asked to be process heat.
+    """
+    own_fuels = "".join(
+        f"; {s.short_desc()} fuels: {', '.join(f.value for f in subsector_fuels)}"
+        for s, subsector_fuels in fuels_of.items()
+        if subsector_fuels != fuels
+    )
+    process_heat = [
+        s.short_desc()
+        for s, r in requested.items()
+        if r == SubsectorRepresentation.ProcessHeat
+    ]
+    return (
+        f"Industry subsectors: {', '.join(s.short_desc() for s in fuels_of)}; "
+        + f"fuels: {', '.join(f.value for f in fuels)}{own_fuels}; "
+        + f"other fuels: {other_fuels}; "
+        + f"asked to be process heat: {', '.join(process_heat) or 'none'}"
     )
 
 

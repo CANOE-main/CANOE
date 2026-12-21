@@ -37,6 +37,9 @@ from canoe.industry.energy_use import (
 from canoe.industry.entities import IndustryEntities, build_industry_entities
 from canoe.industry.input_splits import compute_ceud_shares, compute_input_splits
 from canoe.industry.loaders import CEUD_INDUSTRY_SOURCES
+from canoe.industry.process_heat.heat import HeatGrade
+from canoe.industry.process_heat.loaders import get_process_heat_baseline
+from canoe.industry.representation import IndustryRoutes, split_routes
 from canoe.industry.subsectors import IndustrySubsector
 from canoe.initializer import CANOEBaseConfig
 from canoe.sector_config import resolve_sector_config
@@ -118,12 +121,26 @@ def _config(base: CANOEBaseConfig, **overrides: Any) -> CANOEIndustryConfig:
     return config
 
 
-def _build(cfg: CANOEIndustryConfig) -> tuple[sqlite3.Connection, IndustryEntities]:
-    """The parameters and Temoa objects stages of `build_industry`, on `CEUD`"""
+def _routes(cfg: CANOEIndustryConfig, heat_baseline: pd.DataFrame) -> IndustryRoutes:
+    """The data of `build_industry` on `CEUD`, split by representation"""
     subsectors = cfg.modelled_subsectors()
     ceud = {p: {s: CEUD[p][s] for s in subsectors} for p in cfg.provinces}
-    energy_use = compute_energy_use(ceud, ATLANTIC_SHARES)
-    energy_use_by_source = compute_energy_use_by_source(ceud, ATLANTIC_SHARES)
+    return split_routes(
+        {s: cfg.requested_representation(s) for s in subsectors},
+        compute_energy_use(ceud, ATLANTIC_SHARES),
+        compute_energy_use_by_source(ceud, ATLANTIC_SHARES),
+        heat_baseline,
+        cfg.missing_data_behavior,
+    )
+
+
+def _build(cfg: CANOEIndustryConfig) -> tuple[sqlite3.Connection, IndustryEntities]:
+    """The parameters and Temoa objects stages of `build_industry`, on `CEUD`, with
+    no process heat data"""
+    routes = _routes(cfg, get_process_heat_baseline())
+    assert routes.process_heat.is_empty()
+    energy_use = routes.fuel_mix.energy_use
+    energy_use_by_source = routes.fuel_mix.energy_use_by_source
 
     shares = compute_ceud_shares(energy_use_by_source)
     growth = pd.DataFrame(
@@ -136,7 +153,7 @@ def _build(cfg: CANOEIndustryConfig) -> tuple[sqlite3.Connection, IndustryEntiti
     demand_df = compute_demand(
         energy_use, energy_use_by_source, shares, growth, cfg.other_fuels
     )
-    input_fuels_of = {s: cfg.input_fuels_of(s) for s in subsectors}
+    input_fuels_of = {s: cfg.input_fuels_of(s) for s in routes.fuel_mix.subsectors()}
     input_split_df = compute_input_splits(shares, input_fuels_of, cfg.future_periods)
     demand_df, input_split_df = align_demand_and_splits(
         demand_df, input_split_df, cfg.missing_data_behavior
@@ -274,6 +291,7 @@ class TestDeductOtherFuels:
             "I_pck": 0.3,
         }
 
+
 class TestFreeOtherFuels:
     def test_other_fuels_are_not_a_fuel_import(self, base: CANOEBaseConfig):
         _, entities = _build(_config(base, other_fuels="free"))
@@ -306,3 +324,63 @@ class TestValidity:
                 (region, period, commodity),
             ).fetchone()
             assert total == pytest.approx(1.0), (region, period, commodity)
+
+
+class TestRepresentationRoutes:
+    """The split between the fuel mix and process heat routes (`split_routes`)"""
+
+    def test_every_pair_is_in_exactly_one_route(self, base: CANOEBaseConfig):
+        # Cement asked to be process heat, with process heat data in ON only
+        cfg = _config(base, subsectors={"cement": {"representation": "process_heat"}})
+        heat = pd.DataFrame(
+            {
+                "province": ON,
+                "subsector": CEMENT,
+                "fuel": [CANOEFuel.NaturalGas, CANOEFuel.Coal],
+                "grade": [HeatGrade.High, HeatGrade.Low],
+                "heat": [3.0, 1.0],
+            }
+        )
+        routes = _routes(cfg, heat)
+
+        def pairs(df: pd.DataFrame) -> set[tuple[str, str]]:
+            return {
+                (p.short(), s.short_desc())
+                for p, s in zip(df["province"], df["subsector"])
+            }
+
+        process_heat = {("ON", "CEMENT")}
+        assert pairs(routes.process_heat.heat_baseline) == process_heat
+        assert pairs(routes.process_heat.energy_use_by_source) == process_heat
+        assert pairs(routes.fuel_mix.energy_use) == {
+            ("ON", "MINING"),
+            ("QC", "CEMENT"),
+            ("QC", "MINING"),
+            ("NS", "CEMENT"),
+            ("NS", "MINING"),
+        }
+        assert pairs(routes.fuel_mix.energy_use_by_source) == pairs(
+            routes.fuel_mix.energy_use
+        )
+
+    def test_process_heat_without_data_is_built_as_fuel_mix(
+        self, base: CANOEBaseConfig
+    ):
+        asked = _config(
+            base,
+            subsectors={"cement": {"representation": "process_heat"}},
+            missing_data_behavior="warning",
+        )
+        db_asked, _ = _build(asked)
+        db_default, _ = _build(_config(base))
+        for table in [
+            "technology",
+            "demand",
+            "efficiency",
+            "limit_tech_input_split_annual",
+        ]:
+            query = f"SELECT * FROM {table} ORDER BY 1, 2, 3"
+            assert (
+                db_asked.execute(query).fetchall()
+                == db_default.execute(query).fetchall()
+            ), table

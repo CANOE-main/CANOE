@@ -27,10 +27,18 @@ input_split_operator = "ge"
 # ----------------------------------------------------------
 #                        SUBSECTORS
 # ----------------------------------------------------------
-# Every subsector is modelled with the fuels above. A table per subsector changes
-# that:
+# Every subsector is modelled as fuel mix with the fuels above. A table per
+# subsector changes that:
 #   skip  = true           -> leave the subsector out (no demand, no technology)
 #   fuels = ["ELC", ...]   -> fuels of this subsector instead of the ones above
+#   representation = ...   -> how the subsector is modelled:
+#     "fuel_mix"     (default) one technology with the CEUD fuel mix
+#     "process_heat" process heat met by fossil and electric heat technologies,
+#                    the rest of the energy use as a fixed fuel mix. Only for
+#                    "pulp and paper", "smelting and refining", "cement",
+#                    "chemicals", "iron and steel" and "other manufacturing", and
+#                    only in the provinces with process heat data: fuel mix in the
+#                    others
 # Subsectors: "construction", "pulp and paper", "smelting and refining",
 # "petroleum refining", "cement", "chemicals", "iron and steel",
 # "other manufacturing", "forestry", "mining"
@@ -40,6 +48,9 @@ input_split_operator = "ge"
 #
 # [subsectors."pulp and paper"]
 # fuels = ["ELC", "NG", "WOOD"]
+#
+# [subsectors.cement]
+# representation = "process_heat"
 
 # ----------------------------------------------------------
 #                     RUNTIME SWITCHES
@@ -47,3 +58,21 @@ input_split_operator = "ge"
 # "error" or "warning"
 validation_behavior = "error"      # database lacks periods or regions
 missing_data_behavior = "warning"  # data missing for a modelled subsector
+
+# ----------------------------------------------------------
+#                       PROCESS HEAT
+# ----------------------------------------------------------
+# Options of the subsectors modelled as process heat (ignored if there are none).
+# Kept last: everything after a [table] header belongs to it.
+[process_heat]
+# Share of each fossil fuel in a subsector's process heat, at its base-year share:
+#   "le" -> upper bound, electric heat can replace fossil heat
+#   "e"  -> exact, the base-year mix is frozen
+fossil_share_operator = "le"
+
+# First period electric heat of each temperature grade can be built: the first
+# model period whose label is at least the year given (the pipeline's stages)
+[process_heat.electrification_first_period]
+low = 2030
+medium = 2040
+high = 2045
