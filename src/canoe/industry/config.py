@@ -2,11 +2,17 @@
 Configuration of the CANOE industry sector, one TOML file per run (see
 `configuration/industry-default.toml`).
 
-Each industry subsector of the NRCan CEUD is a technology (e.g. `I_PULP`) with
-unlimited capacity that turns the industry fuels into the subsector's energy demand
-(`I_D_PULP`) with efficiency 1. The demand is the CEUD energy use of the subsector,
-projected with GDP, and the fuel mix is fixed by annual input splits from the CEUD
-fuel shares.
+Each industry subsector of the NRCan CEUD is modelled with one of two
+representations (`SubsectorRepresentation`), chosen per subsector:
+
+- fuel mix: a technology (e.g. `I_PULP`) with unlimited capacity that turns the
+  industry fuels into the subsector's energy demand (`I_D_PULP`) with efficiency 1.
+  The demand is the CEUD energy use of the subsector, projected with GDP, and the
+  fuel mix is fixed by annual input splits from the CEUD fuel shares.
+- process heat: the subsector's process heat is a demand for useful heat met by
+  fossil and electric heat technologies, and the rest of its energy use is a fixed
+  fuel mix. Only where the process heat data covers the subsector; elsewhere it is
+  modelled as fuel mix.
 """
 
 from collections.abc import Callable
@@ -34,7 +40,8 @@ from canoe.common.validation import ValidationBehavior
 from canoe.industry.build import build_industry
 from canoe.industry.demand import OtherFuelsTreatment
 from canoe.industry.loaders import CEUD_INDUSTRY_SOURCES
-from canoe.industry.subsectors import IndustrySubsector
+from canoe.industry.process_heat.heat import HeatGrade
+from canoe.industry.subsectors import IndustrySubsector, SubsectorRepresentation
 
 from ..common.module_inheritance import InheritsFromBase, inherit
 from ..initializer import CANOEBaseConfig
@@ -79,12 +86,21 @@ class IndustrySubsectorConfig(BaseModel):
     [Electricity, NaturalGas]
     >>> IndustrySubsectorConfig().skip, IndustrySubsectorConfig().fuels
     (False, None)
+    >>> IndustrySubsectorConfig(representation="process_heat").representation
+    ProcessHeat
     """
 
     model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)  # pyright: ignore[reportUnannotatedClassAttribute]
 
     skip: bool = False
     """Leave the subsector out of the model: no demand and no technology."""
+
+    representation: SubsectorRepresentation = SubsectorRepresentation.FuelMix
+    """How the subsector is modelled: `fuel_mix` (a single technology with the CEUD
+    fuel mix) or `process_heat` (process heat met by fossil and electric heat, and the
+    rest of the energy use as a fixed fuel mix). `process_heat` is only for the
+    subsectors the process heat data covers; in the provinces it doesn't cover, the
+    subsector is modelled as `fuel_mix`."""
 
     fuels: list[CANOEFuel] | None = None
     """Fuels the subsector's technology consumes, among `SUPPORTED_FUELS`, instead of
@@ -97,9 +113,72 @@ class IndustrySubsectorConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_skipped_without_options(self) -> Self:
-        if self.skip and "fuels" in self.model_fields_set:
-            raise ValueError("fuels does not apply to a skipped subsector")
+        if self.skip and self.model_fields_set & {"fuels", "representation"}:
+            raise ValueError(
+                "fuels and representation do not apply to a skipped subsector"
+            )
         return self
+
+
+class ElectrificationFirstPeriods(BaseModel):
+    """
+    First period electric process heat of each temperature grade can be built,
+    `[process_heat.electrification_first_period]` in TOML. The electric heat of a
+    grade gets its first vintage in the first model period whose label is at least
+    the year given, so a year after the last model period means never.
+
+    The defaults are the pipeline's electrification stages: low temperature first
+    (2030), then medium (2040), then high (2045).
+
+    Examples
+    --------
+    >>> ElectrificationFirstPeriods().of(HeatGrade.Medium)
+    2040
+    """
+
+    model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    low: int = 2030
+    """First period of low-temperature electric heat."""
+
+    medium: int = 2040
+    """First period of medium-temperature electric heat."""
+
+    high: int = 2045
+    """First period of high-temperature electric heat."""
+
+    def of(self, grade: HeatGrade) -> int:
+        """First period of `grade`"""
+        return {
+            HeatGrade.Low: self.low,
+            HeatGrade.Medium: self.medium,
+            HeatGrade.High: self.high,
+        }[grade]
+
+
+class ProcessHeatConfig(BaseModel):
+    """
+    Options of the subsectors modelled as process heat, `[process_heat]` in TOML.
+    Ignored when no subsector is.
+    """
+
+    model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)  # pyright: ignore[reportUnannotatedClassAttribute]
+
+    fossil_share_operator: OperatorCode = OperatorCode.LE
+    """Operator of the share of each fossil fuel in a subsector's process heat, at
+    its base-year share: `le` (upper bound) lets electric heat replace fossil heat,
+    `e` freezes the base-year mix."""
+
+    existing_capacity_vintage: int = 2024
+    """Vintage of the existing fossil heat capacity (the heat each fuel delivered in
+    the base year). Must be before the first model period and an existing period of
+    the database. It retires all at once after the 30-year lifetime of the heat
+    technologies (in 2054 with the default), and new vintages replace it."""
+
+    electrification_first_period: ElectrificationFirstPeriods = Field(
+        default_factory=ElectrificationFirstPeriods
+    )
+    """First period electric heat of each temperature grade can be built."""
 
 
 class CANOEIndustryConfig(
@@ -124,6 +203,7 @@ class CANOEIndustryConfig(
     ...         "provinces": ["ON", "PEI"],
     ...         "gdp": {"source": "cer", "scenario": "Canada Net-zero"},
     ...         "demand_projection_point": "period_end",
+    ...         "model_currency_year": 2020,
     ...         "ceud_data_year": 2022,
     ...         "fuels": ["ELC", "NG", "DSL"],
     ...         "subsectors": {
@@ -182,6 +262,11 @@ class CANOEIndustryConfig(
     demand_projection_point: DemandProjectionPoint = inherit()
     """Year of each period at which GDP scales the demands. Inherited."""
 
+    # Costs
+    model_currency_year: int = inherit()
+    """Year of the Canadian dollars the costs are written in (process heat
+    technologies only). Inherited."""
+
     ceud_data_year: int
     """Year of the NRCan CEUD industry data read (energy use and fuel mix of each
     subsector). GDP projections are indexed to this year. Must be a year of the
@@ -211,9 +296,13 @@ class CANOEIndustryConfig(
     """Operator of the input splits: lower bound (`ge`), upper bound (`le`) or exact
     share (`e`)."""
 
+    process_heat: ProcessHeatConfig = Field(default_factory=ProcessHeatConfig)
+    """Options of the subsectors modelled as process heat."""
+
     # Runtime switches
     validation_behavior: ValidationBehavior = "error"
-    """What to do when the database lacks the periods or regions this sector needs."""
+    """What to do when the database lacks the periods or regions this sector needs,
+    or the process heat data is not for `ceud_data_year`."""
 
     missing_data_behavior: ValidationBehavior = "warning"
     """What to do when data a modelled subsector needs is missing: energy use NRCan
@@ -231,6 +320,32 @@ class CANOEIndustryConfig(
             raise ValueError("every industry subsector is skipped")
         return self
 
+    @model_validator(mode="after")
+    def _check_existing_capacity_vintage(self) -> Self:
+        vintage = self.process_heat.existing_capacity_vintage
+        if vintage >= self.future_periods[0]:
+            raise ValueError(
+                f"process_heat.existing_capacity_vintage ({vintage}) must be before "
+                + f"the first model period ({self.future_periods[0]})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_process_heat_subsectors(self) -> Self:
+        without_data = [
+            s.value
+            for s, options in self.subsectors.items()
+            if options.representation == SubsectorRepresentation.ProcessHeat
+            and not s.has_process_heat_data()
+        ]
+        if without_data:
+            covered = [s.value for s in IndustrySubsector if s.has_process_heat_data()]
+            raise ValueError(
+                f"subsectors {without_data} have no process heat data; process_heat "
+                + f"is only for {covered}"
+            )
+        return self
+
     def subsector_config(self, subsector: IndustrySubsector) -> IndustrySubsectorConfig:
         """Options of `subsector`: its table, or the defaults if it has none"""
         return self.subsectors.get(subsector, IndustrySubsectorConfig())
@@ -238,6 +353,15 @@ class CANOEIndustryConfig(
     def modelled_subsectors(self) -> list[IndustrySubsector]:
         """Subsectors not skipped, in the order of `IndustrySubsector`"""
         return [s for s in IndustrySubsector if not self.subsector_config(s).skip]
+
+    def requested_representation(
+        self, subsector: IndustrySubsector
+    ) -> SubsectorRepresentation:
+        """
+        Representation asked for `subsector`. The one built in each province is
+        decided with the data, see `representation.split_routes`.
+        """
+        return self.subsector_config(subsector).representation
 
     def fuels_of(self, subsector: IndustrySubsector) -> list[CANOEFuel]:
         """Fuels of `subsector`: its own, or the sector's"""
