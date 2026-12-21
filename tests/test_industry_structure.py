@@ -49,11 +49,6 @@ from canoe.industry.process_heat.entities import (
     build_process_heat_entities,
 )
 from canoe.industry.process_heat.heat import HeatDelivery, HeatGrade
-from canoe.industry.process_heat.loaders import (
-    get_electrification_options,
-    get_fossil_heat_costs,
-    get_process_heat_baseline,
-)
 from canoe.industry.process_heat.parameters import compute_process_heat_parameters
 from canoe.industry.representation import IndustryRoutes, split_routes
 from canoe.industry.subsectors import IndustrySubsector
@@ -147,14 +142,18 @@ def _routes(
     heat options or fossil heat costs unless given)"""
     subsectors = cfg.modelled_subsectors()
     ceud = {p: {s: CEUD[p][s] for s in subsectors} for p in cfg.provinces}
+    no_options = pd.DataFrame(
+        columns=["province", "subsector", "grade", "delivery", "year", "potential"]
+    )
+    no_costs = pd.DataFrame(columns=["province", "subsector", "fuel"])
     return split_routes(
         {s: cfg.requested_representation(s) for s in subsectors},
         {s: cfg.input_fuels_of(s) for s in subsectors},
         compute_energy_use(ceud, ATLANTIC_SHARES),
         compute_energy_use_by_source(ceud, ATLANTIC_SHARES),
         heat_baseline,
-        get_electrification_options() if electrification is None else electrification,
-        get_fossil_heat_costs() if fossil_heat_costs is None else fossil_heat_costs,
+        no_options if electrification is None else electrification,
+        no_costs if fossil_heat_costs is None else fossil_heat_costs,
         cfg.missing_data_behavior,
     )
 
@@ -162,7 +161,10 @@ def _routes(
 def _build(cfg: CANOEIndustryConfig) -> tuple[sqlite3.Connection, IndustryEntities]:
     """The parameters and Temoa objects stages of `build_industry`, on `CEUD`, with
     no process heat data"""
-    routes = _routes(cfg, get_process_heat_baseline())
+    no_heat = pd.DataFrame(
+        columns=["province", "subsector", "fuel", "grade", "heat", "efficiency"]
+    )
+    routes = _routes(cfg, no_heat)
     assert routes.process_heat.is_empty()
     energy_use = routes.fuel_mix.energy_use
     energy_use_by_source = routes.fuel_mix.energy_use_by_source

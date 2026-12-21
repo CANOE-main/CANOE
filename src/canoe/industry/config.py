@@ -172,8 +172,8 @@ class ProcessHeatConfig(BaseModel):
     existing_capacity_vintage: int = 2024
     """Vintage of the existing fossil heat capacity (the heat each fuel delivered in
     the base year). Must be before the first model period and an existing period of
-    the database. With the 30-year lifetime of the heat technologies, it doesn't
-    retire within the horizon."""
+    the database. It retires all at once after the 30-year lifetime of the heat
+    technologies (in 2054 with the default), and new vintages replace it."""
 
     electrification_first_period: ElectrificationFirstPeriods = Field(
         default_factory=ElectrificationFirstPeriods
@@ -301,7 +301,8 @@ class CANOEIndustryConfig(
 
     # Runtime switches
     validation_behavior: ValidationBehavior = "error"
-    """What to do when the database lacks the periods or regions this sector needs."""
+    """What to do when the database lacks the periods or regions this sector needs,
+    or the process heat data is not for `ceud_data_year`."""
 
     missing_data_behavior: ValidationBehavior = "warning"
     """What to do when data a modelled subsector needs is missing: energy use NRCan

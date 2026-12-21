@@ -53,7 +53,10 @@ def compute_process_heat_parameters(
 
     The heat technologies (fossil and electric) share two fixed values, the
     pipeline's:
-    - lifetime: 30 years. The existing capacity doesn't retire within the horizon.
+    - lifetime: 30 years, a property of the equipment, not of the model periods.
+      The existing capacity, a single vintage, retires all at once 30 years after
+      it; new vintages replace it (fuels without a cost can't be replaced, see
+      `compute_fossil_heat`).
     - capacity to activity: 28.8 PJ/GW-y, a GW of heat running 8,000 of the 8,760
       hours of a year (31.536 PJ/GW-y × 0.913242).
 
@@ -142,6 +145,24 @@ def compute_process_heat_parameters(
         lifetime=lifetime,
         capacity_to_activity=capacity_to_activity,
     )
+
+
+def check_base_year(
+    route: ProcessHeatRoute, ceud_data_year: int, behavior: ValidationBehavior
+):
+    """
+    Report with `behavior` if the base year of the process heat data is not the
+    CEUD year. The non-process energy use is the CEUD energy use less the base-year
+    heat's fuel, and the GDP growth of every demand is indexed to the CEUD year, so
+    both must be the same year.
+    """
+    years = set(route.heat_baseline["year"]) | set(route.electrification["year"])
+    if years != {ceud_data_year}:
+        handle_validation_issue(
+            f"The process heat data is for {sorted(years)}, but ceud_data_year is "
+            + f"{ceud_data_year}; set ceud_data_year to the process heat base year",
+            behavior,
+        )
 
 
 def select_heat_fuels(
@@ -446,10 +467,16 @@ def compute_nph_energy_use(
     Every fuel the heat burns counts, listed or not: it is what the subsector burned
     for heat in the base year, whatever the model burns instead. Where the heat burns
     more of a fuel than the CEUD publishes (different sources), the fuel's
-    non-process use is 0 and only the published use leaves the total, reported with
-    `missing_data_behavior`. A fuel NRCan doesn't publish stays unpublished (NaN):
-    its share of the non-process use is what the published fuels leave (see
-    `input_splits.compute_ceud_shares`).
+    non-process use is 0 and only the published use leaves the total. That is
+    reported with `missing_data_behavior` if it is more than the CEUD rounding: NRCan
+    publishes PJ to one decimal, so up to 0.05 PJ over is rounding. A fuel NRCan
+    doesn't publish stays unpublished (NaN): its share of the non-process use is what
+    the published fuels leave (see `input_splits.compute_ceud_shares`).
+
+    The shares are of the non-process total, or of the sum of the published
+    non-process uses where that is larger: the published fuels add up to up to a few
+    0.1 PJ more than the published total (rounding), and the shares must add up to
+    at most 1.
 
     params:
     - energy_use, energy_use_by_source: see `energy_use.compute_energy_use` and
@@ -472,7 +499,8 @@ def compute_nph_energy_use(
     by_source = energy_use_by_source.merge(fuel_input, on=[*keys, "fuel"], how="left")
     by_source["fuel_input"] = by_source["fuel_input"].fillna(0.0)
 
-    over = by_source.loc[by_source["fuel_input"] > by_source["energy_use"]]
+    rounding = 0.05
+    over = by_source.loc[by_source["fuel_input"] > by_source["energy_use"] + rounding]
     for province, subsector, fuel, burned, published in zip(
         *(over[k] for k in [*keys, "fuel", "fuel_input", "energy_use"])
     ):
@@ -502,9 +530,15 @@ def compute_nph_energy_use(
     nph["energy_use"] = nph["energy_use"].clip(lower=0.0)
 
     nph = pd.DataFrame(nph[[*keys, "energy_use"]])
-    by_source = by_source.merge(nph.rename(columns={"energy_use": "total"}), on=keys)
+    published = pd.DataFrame(
+        by_source.groupby(keys, as_index=False)["energy_use"].sum()
+    ).rename(columns={"energy_use": "published"})
+    by_source = by_source.merge(
+        nph.rename(columns={"energy_use": "total"}), on=keys
+    ).merge(published, on=keys)
+    denominator = np.maximum(by_source["total"], by_source["published"])
     by_source["share"] = np.where(
-        by_source["total"] > 0, by_source["energy_use"] / by_source["total"], 0.0
+        denominator > 0, by_source["energy_use"] / denominator, 0.0
     )
     return nph, pd.DataFrame(by_source[[*keys, "fuel", "energy_use", "share"]])
 

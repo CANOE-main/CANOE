@@ -4,7 +4,7 @@ module_name = "industry"
 
 # Year of the NRCan CEUD industry data read (energy use and fuel mix of each
 # subsector). GDP projections are indexed to this year.
-ceud_data_year = 2022
+ceud_data_year = 2023
 
 # ----------------------------------------------------------
 #                          FUELS

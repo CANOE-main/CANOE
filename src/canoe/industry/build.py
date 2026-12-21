@@ -37,7 +37,10 @@ from .process_heat.loaders import (
     get_fossil_heat_costs,
     get_process_heat_baseline,
 )
-from .process_heat.parameters import compute_process_heat_parameters
+from .process_heat.parameters import (
+    check_base_year,
+    compute_process_heat_parameters,
+)
 from .representation import split_routes
 from .subsectors import IndustrySubsector, SubsectorRepresentation
 from .validation import validate_db_against_config
@@ -163,6 +166,8 @@ def build_industry(cfg: "CANOEIndustryConfig") -> CANOEModuleOutput:
         # Process heat route: process heat met by fossil and electric heat, and the
         # rest of the energy use as a fixed fuel mix (see `process_heat.parameters`)
         process_heat = routes.process_heat
+        if not process_heat.is_empty():
+            check_base_year(process_heat, cfg.ceud_data_year, cfg.validation_behavior)
         process_heat_params = (
             None
             if process_heat.is_empty()
