@@ -169,6 +169,12 @@ class ProcessHeatConfig(BaseModel):
     its base-year share: `le` (upper bound) lets electric heat replace fossil heat,
     `e` freezes the base-year mix."""
 
+    existing_capacity_vintage: int = 2024
+    """Vintage of the existing fossil heat capacity (the heat each fuel delivered in
+    the base year). Must be before the first model period and an existing period of
+    the database. With the 30-year lifetime of the heat technologies, it doesn't
+    retire within the horizon."""
+
     electrification_first_period: ElectrificationFirstPeriods = Field(
         default_factory=ElectrificationFirstPeriods
     )
@@ -197,6 +203,7 @@ class CANOEIndustryConfig(
     ...         "provinces": ["ON", "PEI"],
     ...         "gdp": {"source": "cer", "scenario": "Canada Net-zero"},
     ...         "demand_projection_point": "period_end",
+    ...         "model_currency_year": 2020,
     ...         "ceud_data_year": 2022,
     ...         "fuels": ["ELC", "NG", "DSL"],
     ...         "subsectors": {
@@ -255,6 +262,11 @@ class CANOEIndustryConfig(
     demand_projection_point: DemandProjectionPoint = inherit()
     """Year of each period at which GDP scales the demands. Inherited."""
 
+    # Costs
+    model_currency_year: int = inherit()
+    """Year of the Canadian dollars the costs are written in (process heat
+    technologies only). Inherited."""
+
     ceud_data_year: int
     """Year of the NRCan CEUD industry data read (energy use and fuel mix of each
     subsector). GDP projections are indexed to this year. Must be a year of the
@@ -305,6 +317,16 @@ class CANOEIndustryConfig(
     def _check_some_subsector_modelled(self) -> Self:
         if not self.modelled_subsectors():
             raise ValueError("every industry subsector is skipped")
+        return self
+
+    @model_validator(mode="after")
+    def _check_existing_capacity_vintage(self) -> Self:
+        vintage = self.process_heat.existing_capacity_vintage
+        if vintage >= self.future_periods[0]:
+            raise ValueError(
+                f"process_heat.existing_capacity_vintage ({vintage}) must be before "
+                + f"the first model period ({self.future_periods[0]})"
+            )
         return self
 
     @model_validator(mode="after")

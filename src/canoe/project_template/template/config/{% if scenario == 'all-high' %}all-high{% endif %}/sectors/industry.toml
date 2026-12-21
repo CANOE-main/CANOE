@@ -1,6 +1,6 @@
 module_name = "industry"
-# data_version, gdp and demand_projection_point are inherited from
-# [compiler.base]; set them here to override
+# data_version, gdp, demand_projection_point and model_currency_year are inherited
+# from [compiler.base]; set them here to override
 
 # Year of the NRCan CEUD industry data read (energy use and fuel mix of each
 # subsector). GDP projections are indexed to this year.
@@ -69,6 +69,9 @@ missing_data_behavior = "warning"  # data missing for a modelled subsector
 #   "le" -> upper bound, electric heat can replace fossil heat
 #   "e"  -> exact, the base-year mix is frozen
 fossil_share_operator = "le"
+# Vintage of the existing fossil heat capacity: before the first model period, and
+# one of the database's existing periods
+existing_capacity_vintage = 2024
 
 # First period electric heat of each temperature grade can be built: the first
 # model period whose label is at least the year given (the pipeline's stages)

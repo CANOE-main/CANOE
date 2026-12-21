@@ -27,6 +27,7 @@ from canoe_schema.v4_0 import DataSet
 
 from canoe.common import CANOEFuel, CANOEFuelImport, CANOEProvince, CANOESector
 from canoe.common.ceud import CEUDEnergyUse
+from canoe.common.loaders import get_exchange_and_inflation_tables
 from canoe.common.naming import DatasetIdentifier
 from canoe.industry.config import CANOEIndustryConfig
 from canoe.industry.demand import align_demand_and_splits, compute_demand
@@ -48,7 +49,12 @@ from canoe.industry.process_heat.entities import (
     build_process_heat_entities,
 )
 from canoe.industry.process_heat.heat import HeatDelivery, HeatGrade
-from canoe.industry.process_heat.loaders import get_process_heat_baseline
+from canoe.industry.process_heat.loaders import (
+    get_electrification_options,
+    get_fossil_heat_costs,
+    get_process_heat_baseline,
+)
+from canoe.industry.process_heat.parameters import compute_process_heat_parameters
 from canoe.industry.representation import IndustryRoutes, split_routes
 from canoe.industry.subsectors import IndustrySubsector
 from canoe.initializer import CANOEBaseConfig
@@ -131,15 +137,24 @@ def _config(base: CANOEBaseConfig, **overrides: Any) -> CANOEIndustryConfig:
     return config
 
 
-def _routes(cfg: CANOEIndustryConfig, heat_baseline: pd.DataFrame) -> IndustryRoutes:
-    """The data of `build_industry` on `CEUD`, split by representation"""
+def _routes(
+    cfg: CANOEIndustryConfig,
+    heat_baseline: pd.DataFrame,
+    electrification: pd.DataFrame | None = None,
+    fossil_heat_costs: pd.DataFrame | None = None,
+) -> IndustryRoutes:
+    """The data of `build_industry` on `CEUD`, split by representation (no electric
+    heat options or fossil heat costs unless given)"""
     subsectors = cfg.modelled_subsectors()
     ceud = {p: {s: CEUD[p][s] for s in subsectors} for p in cfg.provinces}
     return split_routes(
         {s: cfg.requested_representation(s) for s in subsectors},
+        {s: cfg.input_fuels_of(s) for s in subsectors},
         compute_energy_use(ceud, ATLANTIC_SHARES),
         compute_energy_use_by_source(ceud, ATLANTIC_SHARES),
         heat_baseline,
+        get_electrification_options() if electrification is None else electrification,
+        get_fossil_heat_costs() if fossil_heat_costs is None else fossil_heat_costs,
         cfg.missing_data_behavior,
     )
 
@@ -153,13 +168,7 @@ def _build(cfg: CANOEIndustryConfig) -> tuple[sqlite3.Connection, IndustryEntiti
     energy_use_by_source = routes.fuel_mix.energy_use_by_source
 
     shares = compute_ceud_shares(energy_use_by_source)
-    growth = pd.DataFrame(
-        [
-            {"region": p, "period": period, "growth": factor}
-            for p in cfg.provinces
-            for period, factor in GROWTH.items()
-        ]
-    )
+    growth = _growth(cfg)
     demand_df = compute_demand(
         energy_use, energy_use_by_source, shares, growth, cfg.other_fuels
     )
@@ -191,6 +200,17 @@ def _build(cfg: CANOEIndustryConfig) -> tuple[sqlite3.Connection, IndustryEntiti
     )
     entities.build(db)
     return db, entities
+
+
+def _growth(cfg: CANOEIndustryConfig) -> pd.DataFrame:
+    """`GROWTH` in every province of `cfg`"""
+    return pd.DataFrame(
+        [
+            {"region": p, "period": period, "growth": factor}
+            for p in cfg.provinces
+            for period, factor in GROWTH.items()
+        ]
+    )
 
 
 def _database(
@@ -355,6 +375,7 @@ class TestRepresentationRoutes:
                 "fuel": [CANOEFuel.NaturalGas, CANOEFuel.Coal],
                 "grade": [HeatGrade.High, HeatGrade.Low],
                 "heat": [3.0, 1.0],
+                "efficiency": 0.8,
             }
         )
         routes = _routes(cfg, heat)
@@ -539,3 +560,110 @@ class TestProcessHeatObjects:
             "SELECT vintage FROM efficiency WHERE tech = 'I_FREE_OTH' ORDER BY vintage"
         ).fetchall() == [(p,) for p in PERIODS]
         assert _imports(entities.fuel_imports()) == {ELC: ["ON"], NG: ["ON"]}
+
+
+class TestProcessHeatParameters:
+    """
+    The parameters of the process heat route, for ON cement (CEUD: 10 PJ, ELC 2, NG
+    5, COAL 2, OTH 1) with base-year heat from NG (3 PJ at 0.75: 4 PJ burned), COAL
+    (1.2 PJ at 0.6: 2 PJ) and OTH (0.4 PJ low-temperature at 0.8: 0.5 PJ), and a
+    low-temperature electric boiler with a potential of 10 PJ.
+    """
+
+    @staticmethod
+    def _params(cfg: CANOEIndustryConfig) -> ProcessHeatParameters:
+        NG, COAL, OTH = CANOEFuel.NaturalGas, CANOEFuel.Coal, CANOEFuel.Other
+        cement = {"province": ON, "subsector": CEMENT}
+        heat = pd.DataFrame(
+            [
+                {**cement, "fuel": f, "grade": g, "heat": h, "efficiency": e}
+                for f, g, h, e in (
+                    (NG, HeatGrade.High, 3.0, 0.75),
+                    (COAL, HeatGrade.High, 1.2, 0.6),
+                    (OTH, HeatGrade.Low, 0.4, 0.8),
+                )
+            ]
+        )
+        currency = {"currency": "CAD", "currency_year": cfg.model_currency_year}
+        electrification = pd.DataFrame(
+            [
+                {
+                    **cement,
+                    "grade": HeatGrade.Low,
+                    "delivery": HeatDelivery.Boiler,
+                    "potential": 10.0,
+                    "efficiency": 0.95,
+                    "investment_cost": 200.0,
+                    "fixed_cost": 5.0,
+                    **currency,
+                }
+            ]
+        )
+        costs = pd.DataFrame(
+            [
+                {**cement, "fuel": f, "investment_cost": 400.0, "fixed_cost": 10.0}
+                | currency
+                for f in (NG, COAL, OTH)
+            ]
+        )
+        routes = _routes(cfg, heat, electrification, costs)
+        exchange, inflation = get_exchange_and_inflation_tables()
+        return compute_process_heat_parameters(
+            routes.process_heat,
+            {s: cfg.input_fuels_of(s) for s in cfg.modelled_subsectors()},
+            _growth(cfg),
+            cfg.other_fuels,
+            cfg.future_periods,
+            cfg.process_heat.existing_capacity_vintage,
+            {g: cfg.process_heat.electrification_first_period.of(g) for g in HeatGrade},
+            cfg.model_currency_year,
+            exchange,
+            inflation,
+            cfg.missing_data_behavior,
+        )
+
+    @staticmethod
+    def _base_year(df: pd.DataFrame) -> pd.DataFrame:
+        return df.loc[df["period"] == PERIODS[0]]
+
+    def test_heat_and_the_rest_add_up_to_the_energy_use(self, base: CANOEBaseConfig):
+        cfg = _config(
+            base,
+            other_fuels="free",
+            subsectors={"cement": {"representation": "process_heat"}},
+        )
+        params = self._params(cfg)
+        # In the base year (growth 1), the fuel the heat burns at the fossil shares
+        # plus the non-process demand is the CEUD energy use
+        (heat,) = self._base_year(params.heat_demand)["demand"]
+        assert heat == pytest.approx(4.6)
+        efficiency = params.fossil_heat.groupby("fuel")["efficiency"].first()
+        shares = self._base_year(params.fossil_share).set_index("fuel")["share"]
+        assert shares.sum() == pytest.approx(1.0)
+        burned = sum(heat * shares[f] / efficiency[f] for f in shares.index)
+        (nph,) = self._base_year(params.nph_demand)["demand"]
+        assert burned + nph == pytest.approx(10.0)
+        # Low-temperature electric heat from 2030, capped at the low-temperature heat
+        assert params.electric_heat["vintage"].to_list() == [2030]
+        assert params.electric_potential["potential"].to_list() == [
+            pytest.approx(0.4 * GROWTH[2030])
+        ]
+
+    def test_unlisted_fuels_heat_moves_to_the_listed_ones(self, base: CANOEBaseConfig):
+        # Cement without coal or electricity, "Other" deducted: coal heat moves to
+        # natural gas, "Other" heat leaves, and there is no electric heat
+        cfg = _config(
+            base,
+            other_fuels="deduct",
+            subsectors={"cement": {"representation": "process_heat", "fuels": ["NG"]}},
+        )
+        params = self._params(cfg)
+        (heat,) = self._base_year(params.heat_demand)["demand"]
+        assert heat == pytest.approx(4.2)
+        existing = params.fossil_heat.dropna(subset=["existing_capacity"])
+        assert existing["fuel"].to_list() == [CANOEFuel.NaturalGas]
+        assert existing["existing_capacity"].sum() * params.capacity_to_activity == (
+            pytest.approx(4.2)
+        )
+        assert existing["efficiency"].to_list() == [pytest.approx(0.75)]
+        assert params.electric_heat.empty
