@@ -28,6 +28,19 @@ class HeatGrade(StrEnum):
     High = "high"
     """High-temperature heat."""
 
+    def short_desc(self) -> str:
+        """
+        Short description in technology names (e.g. `I_STEEL_PH_ELC_MED_BOILER`).
+
+        Examples
+        --------
+        >>> HeatGrade.Medium.short_desc()
+        'MED'
+        """
+        return {HeatGrade.Low: "LOW", HeatGrade.Medium: "MED", HeatGrade.High: "HIGH"}[
+            self
+        ]
+
     @override
     def __str__(self):
         return str(self.name)
@@ -52,6 +65,17 @@ class HeatDelivery(StrEnum):
 
     Process = "process"
     """Heat applied directly in the process (kilns, furnaces, dryers, ...)."""
+
+    def short_desc(self) -> str:
+        """
+        Short description in technology names (e.g. `I_STEEL_PH_ELC_MED_BOILER`).
+
+        Examples
+        --------
+        >>> HeatDelivery.Boiler.short_desc()
+        'BOILER'
+        """
+        return {HeatDelivery.Boiler: "BOILER", HeatDelivery.Process: "PROCESS"}[self]
 
     @override
     def __str__(self):

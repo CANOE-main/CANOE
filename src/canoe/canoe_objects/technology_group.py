@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from sqlite3 import Connection
 
 from canoe_schema.v4_0 import (
+    LimitActivityShare,
     LimitNewCapacityShare,
     OperatorCode,
     TechGroup,
@@ -17,7 +18,7 @@ from canoe_schema.v4_0 import (
     TechGroupMember,
 )
 
-from canoe.canoe_objects.array_types import RegionVintageArray
+from canoe.canoe_objects.array_types import RegionPeriodArray, RegionVintageArray
 from canoe.canoe_objects.parameter import Parameter, ParameterMetadata, RowOptions
 from canoe.common import CANOEProvince, DataQualityProfile
 from canoe.common.naming import DatasetIdentifier
@@ -41,6 +42,24 @@ class NewCapacityShare:
     operator: OperatorCode
 
 
+@dataclass(frozen=True)
+class ActivityShare:
+    """
+    Share of the group's activity (output) produced by one of its members (a
+    technology or a sub-group), by region and period.
+
+    Parameters
+    ----------
+    parameter : Parameter[RegionPeriodArray]
+        Shares (0-1) and their metadata.
+    operator : OperatorCode
+        Whether the share is an upper bound (`le`), lower bound (`ge`) or exact (`e`).
+    """
+
+    parameter: Parameter[RegionPeriodArray]
+    operator: OperatorCode
+
+
 class TechnologyGroupEntity:
     """
     A named group of technologies: one row in `tech_group` (and `tech_group_label`)
@@ -48,7 +67,8 @@ class TechnologyGroupEntity:
 
     Temoa groups are global (the same in every region), and its limit tables accept a
     group wherever they accept a technology. Here the group holds the limits that
-    compare its members with the whole group (see `with_limit_new_capacity_share`).
+    compare its members with the whole group (see `with_limit_new_capacity_share` and
+    `with_limit_activity_share`).
     The member technologies must be built before the group.
 
     `validate` (called by `build`) checks that:
@@ -57,7 +77,8 @@ class TechnologyGroupEntity:
     - every share limit is on a member technology or on a sub-group of members, is
       within [0, 1], and has values
     - the lower bounds and exact shares of the members add up to at most 1 in every
-      region and vintage (otherwise the model is infeasible)
+      region and vintage (new capacity) or period (activity); otherwise the model is
+      infeasible
 
     Parameters
     ----------
@@ -118,6 +139,8 @@ class TechnologyGroupEntity:
 
         # (member technology or sub-group name, operator) -> share of new capacity
         self.new_capacity_shares: dict[tuple[str, OperatorCode], NewCapacityShare] = {}
+        # (member technology or sub-group name, operator) -> share of activity
+        self.activity_shares: dict[tuple[str, OperatorCode], ActivityShare] = {}
         # sub-group name -> its member technologies (to check they are members here)
         self._sub_groups: dict[str, list[str]] = {}
 
@@ -199,6 +222,79 @@ class TechnologyGroupEntity:
         )
         return self
 
+    def with_limit_activity_share(
+        self,
+        member: "str | TechnologyGroupEntity",
+        shares: RegionPeriodArray,
+        operator: OperatorCode = OperatorCode.LE,
+        notes: str | None = None,
+        data_quality: DataQualityProfile | None = None,
+        reference_code: str | None = None,
+    ):
+        """
+        Limit the share of the group's activity (output, all vintages together) in
+        each period that `member` produces.
+
+        Writes `limit_activity_share`: one row per (region, period) with a value, with
+        `member` as `sub_group` and this group as `super_group`. Calling it again with
+        the same member and operator replaces the shares.
+
+        Parameters
+        ----------
+        member : str or TechnologyGroupEntity
+            A member technology, or a group whose technologies are all members.
+        shares : RegionPeriodArray
+            Share (0-1) of the group's activity, by region and period.
+        operator : OperatorCode
+            Upper bound (`le`, default), lower bound (`ge`) or exact share (`e`).
+
+        Examples
+        --------
+        Natural gas heating produces at most 60% of the heat of the group:
+
+        >>> from canoe.canoe_objects.technology import TechnologyEntity
+        >>> from canoe.common import CANOESector
+        >>> data_id = DatasetIdentifier(CANOESector.Commercial, "DOC", "001")
+        >>> regions = [CANOEProvince.ONTARIO]
+        >>> periods = [2025, 2030]
+        >>> for name, fuel in (("C_HEAT_NG", "C_ng"), ("C_HEAT_ELC", "C_elc")):
+        ...     TechnologyEntity(name, "C_D_DOC", data_id).with_efficiency(
+        ...         fuel, RegionVintageArray(regions, periods, fill=1.0)
+        ...     ).build(db)
+        >>> heat = TechnologyGroupEntity(
+        ...     "C_HEAT", ["C_HEAT_NG", "C_HEAT_ELC"], data_id
+        ... ).with_limit_activity_share(
+        ...     "C_HEAT_NG", RegionPeriodArray(regions, periods, fill=0.6)
+        ... )
+        >>> heat.build(db)
+        >>> for row in db.execute(
+        ...     "SELECT region, period, sub_group, super_group, operator, share, data_id"
+        ...     " FROM limit_activity_share ORDER BY period"
+        ... ):
+        ...     print(row)
+        ('ON', 2025, 'C_HEAT_NG', 'C_HEAT', 'le', 0.6, 'COMDOCON001')
+        ('ON', 2030, 'C_HEAT_NG', 'C_HEAT', 'le', 0.6, 'COMDOCON001')
+
+        Exact shares that add up to more than 1 can't all be met:
+
+        >>> heat.with_limit_activity_share(
+        ...     "C_HEAT_NG", RegionPeriodArray(regions, periods, fill=0.6), OperatorCode.E
+        ... ).with_limit_activity_share(
+        ...     "C_HEAT_ELC", RegionPeriodArray(regions, periods, fill=0.5), OperatorCode.E
+        ... ).validate()
+        Traceback (most recent call last):
+        ...
+        ValueError: Technology group C_HEAT: lower bounds and exact activity shares add up to 1.1 (> 1) at Ontario, 2025
+        """
+        if isinstance(member, TechnologyGroupEntity):
+            self._sub_groups[member.name] = member.members
+            member = member.name
+        self.activity_shares[(member, operator)] = ActivityShare(
+            Parameter(shares, ParameterMetadata(notes, reference_code, data_quality)),
+            operator,
+        )
+        return self
+
     def validate(self) -> None:
         """
         Check the group and its limits before writing them (called by `build`).
@@ -228,42 +324,69 @@ class TechnologyGroupEntity:
                 f"Technology group {self.name}: members listed more than once: {duplicates}"
             )
 
-        # Lower bounds and exact shares: their total by (region, vintage)
+        self._check_shares(
+            "new capacity",
+            {k: (s.parameter, s.operator) for k, s in self.new_capacity_shares.items()},
+            "vintage",
+        )
+        self._check_shares(
+            "activity",
+            {k: (s.parameter, s.operator) for k, s in self.activity_shares.items()},
+            "period",
+        )
+
+    def _check_shares(
+        self,
+        kind: str,
+        shares: dict[
+            tuple[str, OperatorCode],
+            tuple[
+                Parameter[RegionVintageArray] | Parameter[RegionPeriodArray],
+                OperatorCode,
+            ],
+        ],
+        time_dim: str,
+    ) -> None:
+        """
+        Check the share limits of one kind (`kind`, e.g. "activity", in messages):
+        on members, with values within [0, 1], and lower bounds and exact shares
+        adding up to at most 1 by region and `time_dim` (`vintage` or `period`).
+        """
         totals: dict[tuple[CANOEProvince, int], float] = {}
-        for (member, operator), share in self.new_capacity_shares.items():
+        for (member, _), (parameter, operator) in shares.items():
             technologies = self._sub_groups.get(member, [member])
             outside = [t for t in technologies if t not in self.members]
             if outside:
                 raise ValueError(
-                    f"Technology group {self.name}: new capacity share of {member}, "
+                    f"Technology group {self.name}: {kind} share of {member}, "
                     + (
                         "which is not a member"
                         if member not in self._sub_groups
                         else f"whose technologies {outside} are not members"
                     )
                 )
-            records = share.parameter.values.to_records()
+            records = parameter.values.to_records()
             if not records:
                 raise ValueError(
-                    f"Technology group {self.name}: new capacity share of {member} "
+                    f"Technology group {self.name}: {kind} share of {member} "
                     + "was set but has no values"
                 )
             for record in records:
                 value = record["value"]
                 if value < 0 or value > 1:
                     raise ValueError(
-                        f"Technology group {self.name}: new capacity share {value} of "
+                        f"Technology group {self.name}: {kind} share {value} of "
                         + f"{member} outside [0, 1] at {record['region']}, "
-                        + f"{record['vintage']}"
+                        + f"{record[time_dim]}"
                     )
                 if operator in (OperatorCode.GE, OperatorCode.E):
-                    key = (record["region"], record["vintage"])
+                    key = (record["region"], record[time_dim])
                     totals[key] = totals.get(key, 0.0) + value
-        for (region, vintage), total in totals.items():
+        for (region, time), total in totals.items():
             if total > 1 + 1e-9:
                 raise ValueError(
-                    f"Technology group {self.name}: lower bounds and exact new "
-                    + f"capacity shares add up to {total:g} (> 1) at {region}, {vintage}"
+                    f"Technology group {self.name}: lower bounds and exact {kind} "
+                    + f"shares add up to {total:g} (> 1) at {region}, {time}"
                 )
 
     def build(self, db_conn: Connection):
@@ -327,5 +450,28 @@ class TechnologyGroupEntity:
             ]
             sql, params = LimitNewCapacityShare.bulk_insert_or_ignore_sql(
                 limits, include_nulls=True
+            )
+            db_conn.executemany(sql, params)
+
+        # Shares of activity
+        for (member, operator), share in self.activity_shares.items():
+            meta = share.parameter.metadata
+            activity_limits = [
+                LimitActivityShare(
+                    region=row["region"].short(),
+                    period=row["period"],
+                    sub_group=member,
+                    super_group=self.name,
+                    operator=operator,
+                    share=row["value"],
+                    notes=options.notes(meta, i),
+                    data_source=options.reference(meta, i),
+                    data_id=options.dataset_code(row["region"]),
+                    **options.data_quality(meta, i),
+                )
+                for i, row in enumerate(share.parameter.values.to_records())
+            ]
+            sql, params = LimitActivityShare.bulk_insert_or_ignore_sql(
+                activity_limits, include_nulls=True
             )
             db_conn.executemany(sql, params)

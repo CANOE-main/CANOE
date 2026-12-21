@@ -22,9 +22,10 @@ from .energy_use import (
     compute_energy_use_by_source,
     load_ceud_tables,
 )
-from .entities import build_industry_entities
+from .entities import build_fuel_mix_entities, build_industry_entities
 from .input_splits import compute_ceud_shares, compute_input_splits
 from .loaders import get_statcan_atlantic_industry_shares
+from .process_heat.entities import ProcessHeatEntities
 from .process_heat.loaders import get_process_heat_baseline
 from .representation import split_routes
 from .subsectors import IndustrySubsector, SubsectorRepresentation
@@ -150,9 +151,8 @@ def build_industry(cfg: "CANOEIndustryConfig") -> CANOEModuleOutput:
         )
         db_conn.executemany(sql, params)
 
-        # A demand and a technology per subsector (demands first: the technologies
-        # output them), then the free supply of "Other" fuels if they are inputs
-        entities = build_industry_entities(
+        # Fuel mix route: a demand and a technology per subsector
+        fuel_mix_entities = build_fuel_mix_entities(
             demand_df,
             input_split_df,
             input_fuels_of,
@@ -166,11 +166,23 @@ def build_industry(cfg: "CANOEIndustryConfig") -> CANOEModuleOutput:
                 cfg.other_fuels,
             ),
             split_notes=_input_split_notes(cfg.ceud_data_year),
+            data_id=sector_data_id,
+        )
+        # Process heat route (empty until its parameters are computed, see the
+        # check after `split_routes`)
+        process_heat_entities = ProcessHeatEntities.empty()
+        # Both routes (demands first: the technologies output them), then the free
+        # supply of "Other" fuels if a technology of either takes them
+        entities = build_industry_entities(
+            fuel_mix_entities,
+            process_heat_entities,
+            cfg.future_periods,
             lifetime=cfg.period_step,
             data_id=sector_data_id,
         )
         logger.info(
-            f"Building {len(entities.demands)} industry demands and technologies"
+            f"Building {len(fuel_mix_entities.demands)} industry demands and "
+            + "technologies"
             + (
                 ", and the free supply of other fuels"
                 if entities.free_other_supply is not None
